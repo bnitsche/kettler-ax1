@@ -1,13 +1,17 @@
-// Service page (#/service, not in the menu): device state, live device data, chest straps, backup.
+// Service page (#/service, not in the menu): device state, live device data, chest straps,
+// function test, backup, background.
 
 import { el } from '../lib/dom.js';
 import { api } from '../lib/api.js';
 import * as live from '../lib/live.js';
 import { mmss } from '../lib/format.js';
 import { backupName, restoreText } from '../lib/backup-name.js';
-import { durationText, bytesText, traceLine, keysText, countText, bluetoothText } from '../lib/service-format.js';
+import { durationText, dbSizeText, traceLine, keysText, countText, bluetoothText } from '../lib/service-format.js';
 import { openConfirmDialog } from './confirm-dialog.js';
 import { strapTab } from './service-strap.js';
+import { functestTab } from './service-functest.js';
+import { themeTab } from './service-theme.js';
+import { keypadIcon } from '../lib/keypad-icon.js';
 
 const TAB_KEY = 'kettler.serviceTab';
 const STATUS_MS = 3000;
@@ -53,7 +57,9 @@ export function mount(root) {
     { id: 'state', label: 'Zustand', ...stateTab() },
     { id: 'live', label: 'Live', ...liveTab() },
     { id: 'strap', label: 'Brustgurt', ...strapTab() },
+    { id: 'functest', label: 'Funktionstest', ...functestTab() },
     { id: 'backup', label: 'Backup', ...backupTab() },
+    { id: 'theme', label: 'Darstellung', ...themeTab() },
   ];
   let active = null;
   const bar = el('div', { class: 'tabs', role: 'tablist' });
@@ -79,6 +85,8 @@ export function mount(root) {
       t.button.classList.toggle('active', t === next);
       t.button.setAttribute('aria-selected', t === next ? 'true' : 'false');
     }
+    // On a phone the tab bar scrolls; keep the chosen tab in sight.
+    next.button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     holder.replaceChildren(next.panel);
     next.start();
     saveTab(next.id);
@@ -96,12 +104,20 @@ export function mount(root) {
 function stateTab() {
   const rows = el('dl', { class: 'service-grid' });
   const error = el('p', { class: 'error', role: 'alert', hidden: true });
-  const panel = el('section', { class: 'panel tab-panel', role: 'tabpanel' }, rows, error);
+  const note = el('p', { class: 'muted service-note' },
+    'Datenbank: Daten / Schreibprotokoll. Das Protokoll nimmt neue Werte zuerst auf und bleibt bei etwa 4 MB stehen; ins Backup kommen nur die Daten.');
+  const panel = el('section', { class: 'panel tab-panel', role: 'tabpanel' }, rows, note, error);
   let timer = null;
   let names = new Map();
 
   function row(label, value, cls) {
     return [el('dt', {}, label), el('dd', cls ? { class: cls } : {}, value)];
+  }
+
+  // The same icon as on the training screen while the keypad channel is connected.
+  function keypadValue(keys, connected) {
+    const text = keysText(keys, connected);
+    return connected ? el('span', {}, keypadIcon(), text) : text;
   }
 
   function rideText() {
@@ -128,11 +144,11 @@ function stateTab() {
       ...row('Verbindung', s.device_url, 'mono'),
       ...(adapter ? row('Adapter', adapter) : []),
       ...row('Letzter Abbruch', lastDrop),
-      ...row('Tasten', keysText(s.keys, Boolean(view && view.keypad))),
+      ...row('Bedienteil', keypadValue(s.keys, Boolean(view && view.keypad))),
       ...row('Bluetooth', bluetoothText(s.bluetooth)),
       ...row('Fahrt', rideText()),
       ...row('Server', `Version ${s.server.version} (${s.server.commit}) · läuft seit ${durationText(now - s.server.started_at_ms)}`),
-      ...row('Datenbank', `${bytesText(s.db.size_bytes)} · Schema v${s.db.schema_version} · ${countText(s.db.persons, 'Fahrer', 'Fahrer')} · ${countText(s.db.programs, 'Programm', 'Programme')} · ${countText(s.db.rides, 'Fahrt', 'Fahrten')}`),
+      ...row('Datenbank', `${dbSizeText(s.db.data_bytes, s.db.wal_bytes)} · Schema v${s.db.schema_version} · ${countText(s.db.persons, 'Fahrer', 'Fahrer')} · ${countText(s.db.programs, 'Programm', 'Programme')} · ${countText(s.db.rides, 'Fahrt', 'Fahrten')}`),
       ...row('Datei', s.db.path, 'mono'),
     );
   }

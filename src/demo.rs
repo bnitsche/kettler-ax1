@@ -5,8 +5,10 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::db::{self, PersonUpdate, Recovery, RecoverySource, RideSummary};
-use crate::program::{FlatSegment, target_at};
-use crate::protocol::Status;
+use crate::drive::Drive;
+use crate::program::{FlatSegment, RouteInfo, target_at};
+use crate::route::{self, Route};
+use crate::protocol::{DeviceLimits, Status};
 use crate::session::Sample;
 use crate::sim::HeartModel;
 
@@ -25,6 +27,8 @@ struct Rider {
     progress_bpm: f64,
     /// Days ago and program (`None` = free ride), oldest first.
     rides: &'static [(i64, Option<&'static str>)],
+    /// Days ago and share of the pass route ridden before stopping.
+    route_ride: (i64, f64),
 }
 
 const RIDERS: [Rider; 2] = [
@@ -46,6 +50,7 @@ const RIDERS: [Rider; 2] = [
             (6, None),
             (3, Some("Pyramide")),
         ],
+        route_ride: (5, 1.0),
     },
     Rider {
         name: "Alice",
@@ -61,6 +66,7 @@ const RIDERS: [Rider; 2] = [
             (7, Some("Pyramide")),
             (2, Some("Grundlage 30")),
         ],
+        route_ride: (4, 0.4),
     },
 ];
 
@@ -105,6 +111,10 @@ pub fn generate(path: &Path, now_unix: i64) -> Result<()> {
     let db = db::open(path)?;
     let strap = db.add_strap(crate::strap::SIM_ADDRESS, "HRM-Dual")?;
     let programs = db.list_programs()?;
+    let route = pass_route()?;
+    let info = RouteInfo { difficulty_pct: ROUTE_DIFFICULTY_PCT, curve_max_deg: 70, stats: route.stats(), dropped_points: 0 };
+    let route_id = db.save_route_program(None, ROUTE_NAME, &info, Some(&route))?;
+    let route_program = db.get_program(route_id)?.expect("route program was just saved");
     let today = now_unix.div_euclid(DAY) * DAY;
     let mut rng = Rng(0x4B45_5454_4C45_5221);
     for (index, rider) in RIDERS.iter().enumerate() {
@@ -125,7 +135,7 @@ pub fn generate(path: &Path, now_unix: i64) -> Result<()> {
             let segments = program.map_or_else(free_ride, |p| p.expand());
             // Evenings between 17:00 and 19:00 UTC.
             let started_at = today - days_ago * DAY + 17 * 3600 + (rng.unit() * 7200.0) as i64;
-            let (ride_id, params) = db.start_ride(person, program, started_at)?;
+            let (ride_id, params) = db.start_ride(person, program, started_at, None)?;
             let fitness = rider.progress_bpm * days_ago as f64 / 28.0;
             let strap_pulse = days_ago <= STRAP_DAYS;
             let samples = ride_samples(&segments, rider.rest_pulse + fitness, strap_pulse, started_at, &mut rng);
@@ -156,6 +166,7 @@ pub fn generate(path: &Path, now_unix: i64) -> Result<()> {
                     id: ride_id,
                     person_id: person,
                     program_name: name.map(String::from),
+                    program_id: None,
                     started_at,
                     ride_secs: stats.ride_secs,
                     avg_watts: stats.avg_watts,
@@ -174,8 +185,138 @@ pub fn generate(path: &Path, now_unix: i64) -> Result<()> {
                 },
             )?;
         }
+        let (days_ago, share) = rider.route_ride;
+        let started_at = today - days_ago * DAY + 17 * 3600 + (rng.unit() * 7200.0) as i64;
+        let profile = route.profile(db::ROUTE_PROFILE_STEP_M);
+        let (ride_id, params) = db.start_ride(person, Some(&route_program), started_at, Some(&profile))?;
+        let fitness = rider.progress_bpm * days_ago as f64 / 28.0;
+        let strap_pulse = days_ago <= STRAP_DAYS;
+        let samples = route_samples(&route, rider, rider.rest_pulse + fitness, strap_pulse, share, started_at, &mut rng);
+        db.add_samples(ride_id, &samples)?;
+        let stats = db::summarize(&samples, &params);
+        let reached = samples.last().and_then(|s| s.route_m).unwrap_or(0.0);
+        db.finish_ride(
+            ride_id,
+            &RideSummary {
+                id: ride_id,
+                person_id: person,
+                program_name: Some(ROUTE_NAME.to_string()),
+                program_id: None,
+                started_at,
+                ride_secs: stats.ride_secs,
+                avg_watts: stats.avg_watts,
+                max_watts: stats.max_watts,
+                avg_pulse: stats.avg_pulse,
+                max_pulse: stats.max_pulse,
+                distance_m: stats.distance_m,
+                energy_kj: stats.energy_kj,
+                finished: true,
+                ended_at: Some(started_at + i64::from(stats.ride_secs)),
+                avg_rpm: stats.avg_rpm,
+                max_rpm: stats.max_rpm,
+                weight_kg: params.weight_kg,
+                flat_watts: params.flat_watts,
+                // On a route the climbing is the route's up to the reached position.
+                elevation_gain_m: route.gain_until(reached),
+            },
+        )?;
     }
     Ok(())
+}
+
+const ROUTE_NAME: &str = "Demo-Pass";
+const ROUTE_DIFFICULTY_PCT: u8 = 50;
+/// Cadence of the route rides; the rider shifts to stay near a power cap instead.
+const ROUTE_RPM: f64 = 85.0;
+/// Power cap of a route ride as a multiple of the rider's flat-road power.
+const ROUTE_POWER_FACTOR: f64 = 2.2;
+
+/// A self-made pass: about 15 km, 900 m of climbing and six hairpins, in local metres.
+fn pass_route() -> Result<Route> {
+    const LENGTH_M: f64 = 15_000.0;
+    const STEP_M: f64 = 10.0;
+    const RADIUS_M: f64 = 40.0;
+    // Start of each hairpin; the turns alternate left and right.
+    const HAIRPINS_M: [f64; 6] = [6_000.0, 6_900.0, 7_800.0, 9_500.0, 10_300.0, 11_100.0];
+    let hairpin_len = std::f64::consts::PI * RADIUS_M;
+    let (mut x, mut y, mut heading) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut points = Vec::new();
+    let mut s = 0.0;
+    while s <= LENGTH_M {
+        // A gentle valley road bends a little, the hairpins turn by 180 degrees.
+        let turn = HAIRPINS_M.iter().position(|&h| (h..h + hairpin_len).contains(&s)).map_or_else(
+            || 0.004 * (s / 900.0).sin(),
+            |i| if i % 2 == 0 { 1.0 / RADIUS_M } else { -1.0 / RADIUS_M },
+        );
+        let ele = 600.0 + 900.0 * s / LENGTH_M + 15.0 * (s / 700.0).sin();
+        points.push([x, y, ele]);
+        heading += turn * STEP_M;
+        x += heading.cos() * STEP_M;
+        y += heading.sin() * STEP_M;
+        s += STEP_M;
+    }
+    Ok(route::from_local(&points)?.0)
+}
+
+/// One sample per second on `route` up to `stop_share` of its length, with the virtual
+/// bike: the rider holds the cadence and shifts to keep the power below a cap.
+fn route_samples(
+    route: &Route,
+    rider: &Rider,
+    rest_pulse: f64,
+    strap: bool,
+    stop_share: f64,
+    started_at: i64,
+    rng: &mut Rng,
+) -> Vec<Sample> {
+    let mut drive = Drive::new(rider.weight_kg, ROUTE_DIFFICULTY_PCT);
+    let cap = f64::from(rider.flat_watts) * ROUTE_POWER_FACTOR;
+    let stop_m = route.length_m() * stop_share;
+    let mut heart = HeartModel::new(rest_pulse);
+    let (mut actual, mut energy_kj, mut samples) = (0.0_f64, 0.0_f64, Vec::new());
+    let mut secs = 0_u32;
+    while drive.pos_m < stop_m && secs < 4 * 3600 {
+        secs += 1;
+        let rpm = (ROUTE_RPM + 3.0 * (f64::from(secs) / 31.0).sin() + rng.noise(1.5)).round().clamp(78.0, 92.0) as u16;
+        if secs.is_multiple_of(5) {
+            // The highest gear within one step of the current one that stays under the cap.
+            let first = drive.gear.saturating_sub(1);
+            let last = (drive.gear + 1).min(drive.gears().len() - 1);
+            drive.gear = (first..=last)
+                .rev()
+                .find(|&g| {
+                    let mut trial = drive.clone();
+                    trial.gear = g;
+                    trial.step(route, rpm, 1.0) <= cap
+                })
+                .unwrap_or(first);
+        }
+        let target = drive.step(route, rpm, 1.0);
+        actual += (target - actual).clamp(-RAMP_WATTS_PER_SEC, RAMP_WATTS_PER_SEC);
+        let watts = (actual + rng.noise(0.6)).max(0.0);
+        heart.step(watts, true, 1.0);
+        energy_kj += watts / 1000.0;
+        samples.push(Sample {
+            ride_secs: secs,
+            status: Status {
+                pulse: (heart.bpm() + rng.noise(1.5)).round() as u16,
+                rpm,
+                speed_x10: (drive.v_ms * 36.0).round() as u16,
+                distance: (drive.pos_m / 100.0) as u16,
+                target_watts: target.round() as u16,
+                energy: energy_kj as u16,
+                elapsed_secs: secs,
+                actual_watts: watts.round() as u16,
+                recovery: false,
+            },
+            target_watts: DeviceLimits::default().clamp(target.round() as i32),
+            at_unix_ms: Some((started_at + i64::from(secs)) * 1000),
+            strap_pulse: strap.then(|| (heart.bpm() - 1.0 + rng.noise(0.7)).round() as u16),
+            route_m: Some(drive.pos_m),
+            gear: Some(drive.gear as u8 + 1),
+        });
+    }
+    samples
 }
 
 /// One sample per second over `segments`, like a ride with the cockpit (and the strap).
@@ -211,6 +352,8 @@ fn ride_samples(segments: &[FlatSegment], rest_pulse: f64, strap: bool, started_
                 target_watts: target,
                 at_unix_ms: Some((started_at + i64::from(secs)) * 1000),
                 strap_pulse: strap.then(|| (heart.bpm() - 1.0 + rng.noise(0.7)).round() as u16),
+                route_m: None,
+                gear: None,
             }
         })
         .collect()
@@ -322,6 +465,42 @@ mod tests {
                 assert!((NOW - 28 * DAY..NOW - DAY).contains(&r.started_at), "{}", r.started_at);
             }
         }
+    }
+
+    #[test]
+    fn route_rides_of_bob_and_alice() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = generated(&dir, "demo.db");
+        let persons = db.list_persons().unwrap();
+        let mut shares = Vec::new();
+        let mut gains = Vec::new();
+        for person in &persons {
+            let rides = db.list_rides(person.id).unwrap();
+            let ride = rides.iter().find(|r| r.program_name.as_deref() == Some(ROUTE_NAME)).expect("route ride");
+            let detail = db.get_ride(ride.id).unwrap().unwrap();
+            let route = detail.route.expect("route snapshot");
+            assert!((14_000.0..16_000.0).contains(&route.length_m), "{}", route.length_m);
+            assert!(detail.samples.iter().all(|s| s.route_m.is_some() && s.gear.is_some()));
+            assert!(detail.samples.iter().all(|s| s.status.speed_x10 > 0));
+            assert!((ride.distance_m - route.reached_m).abs() < 50.0, "{} vs {}", ride.distance_m, route.reached_m);
+            shares.push(route.reached_m / route.length_m);
+            gains.push(ride.elevation_gain_m);
+        }
+        // Bob rode the whole pass with about 900 m of climbing, Alice stopped early.
+        assert!((800.0..1000.0).contains(&gains[0]), "{}", gains[0]);
+        assert!(shares[0] > 0.99, "{}", shares[0]);
+        assert!((0.35..0.5).contains(&shares[1]), "{}", shares[1]);
+        assert!(gains[1] > 100.0 && gains[1] < gains[0], "{}", gains[1]);
+    }
+
+    #[test]
+    fn pass_has_hairpins_and_about_900_m_of_climbing() {
+        let route = pass_route().unwrap();
+        let stats = route.stats();
+        assert!((14_500.0..15_500.0).contains(&stats.length_m), "{}", stats.length_m);
+        assert!((850.0..1000.0).contains(&stats.gain_m), "{}", stats.gain_m);
+        let slowest = route.safe_kmh.iter().copied().fold(f32::MAX, f32::min);
+        assert!(slowest < 50.0, "no hairpin slows the rider: {slowest} km/h");
     }
 
     #[test]

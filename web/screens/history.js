@@ -3,16 +3,18 @@
 import { api } from '../lib/api.js';
 import * as live from '../lib/live.js';
 import { el } from '../lib/dom.js';
-import { km, whole, dateTime, duration, energy, energyLine, cockpitNote, rpmPair, rpmValue } from '../lib/format.js';
+import { km, whole, decimal1, dateTime, duration, energy, energyLine, cockpitNote, rpmPair, rpmValue } from '../lib/format.js';
 import { programPath, tracePath, scaleMax, cadenceMax, compareScale, downsample, nearestPoint, medianSpacing } from '../lib/chart.js';
 import { svgEl, chartGrid, cadenceAxis, legendToggles, attachScrub, recoveryMarks, elevationStrip } from '../lib/chart-dom.js';
 import { heightText } from '../lib/elevation.js';
 import { gradeText, storedRecoveryText, recoveryNear } from '../lib/recovery.js';
 import { loadLines } from '../lib/lines.js';
-import { rideState } from '../lib/history.js';
+import { rideState, backTarget, routeSummary } from '../lib/history.js';
 import { loadSelected, saveSelected } from '../lib/selection.js';
 import { rideDeleteText } from '../lib/delete-text.js';
 import { openConfirmDialog } from './confirm-dialog.js';
+import { riderSelect, programSelect, filterCount } from './ride-filter.js';
+import { filterRides, effectiveFilter, loadFilter, saveFilter } from '../lib/program-filter.js';
 import { samplePulse, pulseBySource } from '../lib/pulse.js';
 
 const CHART_W = 1000;
@@ -87,31 +89,44 @@ export const list = {
   mount(root) {
     let persons = [];
     let selected = loadSelected();
-    let picking = selected == null;
     let rides = [];
+    let program = null;
     let ticked = [];
     let disposed = false;
     let loadToken = 0;
     const slots = new Map(); // ride id -> badge slot
 
     const error = el('p', { class: 'error', role: 'alert', hidden: true });
+    const head = el('div', { class: 'filter-controls' });
     const body = el('div', { class: 'history-body' });
-    root.append(page(el('h1', {}, 'Verlauf'), error, body));
+    root.append(page(el('h1', {}, 'Verlauf'), error, head, body));
 
     function showError(msg) {
       error.textContent = msg || '';
       error.hidden = !msg;
     }
 
-    function renderPicker() {
-      body.replaceChildren(
-        el('h2', {}, 'Wessen Fahrten?'),
-        el('div', { class: 'choice-list' }, ...persons.map((p) => el('button', {
-          type: 'button',
-          class: `choice${p.id === selected ? ' selected' : ''}`,
-          onclick: () => { selected = p.id; saveSelected(p.id); picking = false; loadRides(); },
-        }, p.name))),
-        persons.length === 0 ? el('p', { class: 'muted' }, 'Noch keine Person angelegt.') : '');
+    function pickRider(id) {
+      selected = id;
+      saveSelected(id);
+      // Another rider starts with all programs.
+      program = null;
+      saveFilter(id, null);
+      loadRides();
+    }
+
+    function pickProgram(p) {
+      program = p;
+      saveFilter(selected, p);
+      ticked = [];
+      renderList();
+    }
+
+    /** The rider dropdown, and once the rides are there the program dropdown with its count. */
+    function renderHead(loaded) {
+      const shown = filterRides(rides, program);
+      head.replaceChildren(riderSelect(persons, selected, pickRider),
+        ...(loaded && rides.length ? [programSelect(rides, program, pickProgram), filterCount(shown.length, rides.length)] : []));
     }
 
     function toggle(id) {
@@ -154,8 +169,9 @@ export const list = {
     }
 
     function renderList() {
-      const person = persons.find((p) => p.id === selected);
+      renderHead(true);
       slots.clear();
+      const shown = filterRides(rides, program);
       const compareBtn = el('button', {
         type: 'button',
         class: 'btn primary',
@@ -163,15 +179,12 @@ export const list = {
         onclick: () => { location.hash = `#/history/compare/${ticked[0]}/${ticked[1]}`; },
       }, 'Vergleichen');
       body.replaceChildren(
-        el('div', { class: 'page-head' },
-          el('h2', {}, person ? person.name : 'Fahrten'),
-          el('div', { class: 'row-actions' },
-            el('span', { class: 'muted' }, ticked.length === 2 ? '2 Fahrten gewählt' : 'Zwei Fahrten zum Vergleichen ankreuzen'),
-            compareBtn,
-            el('button', { type: 'button', class: 'btn', onclick: () => { picking = true; renderPicker(); } }, 'Person wechseln'))),
         rides.length === 0
           ? el('p', { class: 'muted' }, 'Noch keine Fahrten.')
-          : el('div', { class: 'ride-rows' }, ...rides.map(row)));
+          : el('div', { class: 'page-head compare-head' },
+            el('span', { class: 'muted' }, ticked.length === 2 ? '2 Fahrten gewählt' : 'Zwei Fahrten zum Vergleichen ankreuzen'),
+            compareBtn),
+        rides.length === 0 ? '' : el('div', { class: 'ride-rows' }, ...shown.map(row)));
     }
 
     function updateBadges() {
@@ -186,12 +199,15 @@ export const list = {
       showError('');
       if (!keepView) {
         ticked = [];
+        renderHead(false);
         body.replaceChildren(el('p', { class: 'muted' }, 'Lade …'));
       }
       try {
         const r = await api(`/api/rides?person_id=${selected}`);
         if (disposed || token !== loadToken) return;
         rides = r;
+        program = effectiveFilter(rides, loadFilter(selected));
+        ticked = ticked.filter((id) => filterRides(rides, program).some((x) => x.id === id));
         renderList();
       } catch (e) {
         if (disposed || token !== loadToken) return;
@@ -208,15 +224,19 @@ export const list = {
         return;
       }
       if (disposed) return;
-      if (selected != null && !persons.some((p) => p.id === selected)) { selected = null; picking = true; }
-      if (picking) renderPicker();
-      else loadRides();
+      if (persons.length === 0) {
+        body.replaceChildren(el('p', { class: 'muted' }, 'Noch keine Person angelegt. Unter „Training“ anlegen.'));
+        return;
+      }
+      // A remembered rider that was deleted meanwhile, or none yet: the first one instead.
+      if (!persons.some((p) => p.id === selected)) selected = persons[0].id;
+      loadRides();
     }
 
     // Badges of unfinished rides follow the live state; a ride that just ended is fetched again.
     const off = watchLive(
-      () => { if (!picking) updateBadges(); },
-      () => { if (!picking) loadRides(true); });
+      () => { if (persons.length) updateBadges(); },
+      () => { if (persons.length) loadRides(true); });
     init();
     return () => { disposed = true; off(); };
   },
@@ -226,7 +246,7 @@ export const list = {
 const sourcePair = (p) => (p ? `${p.avg} / ${p.max}` : '–');
 
 /** `bySource` (from `pulseBySource`) splits the pulse into strap and ear clip when the ride had a strap. */
-function summaryGrid(s, bySource) {
+function summaryGrid(s, bySource, route) {
   const item = (label, value, unit) => el('div', { class: 'tile sum-item' },
     el('span', { class: 'lbl' }, label), el('span', { class: 'mid' }, value, unit ? el('small', {}, ` ${unit}`) : ''));
   const e = energy(s.energy_kj);
@@ -239,6 +259,7 @@ function summaryGrid(s, bySource) {
       : [item('Ø / max Puls', pulsePair(s), s.avg_pulse == null ? '' : '/min')]),
     item('Ø / max U/min', rpmPair(s), s.avg_rpm == null ? '' : 'U/min'),
     item('Strecke', km(s.distance_m), 'km'),
+    ...(route ? [item('Ø Tempo', decimal1(route.avgKmh), 'km/h')] : []),
     item('Hm bergauf', gainValue(s)),
     el('div', { class: 'tile sum-item sum-energy' },
       el('span', { class: 'lbl' }, 'Arbeit · Verbrauch'),
@@ -251,7 +272,8 @@ function rideTitle(s) {
 }
 
 function backLink() {
-  return el('a', { href: '#/history', class: 'btn' }, 'Zurück zum Verlauf');
+  const back = backTarget(location.hash);
+  return el('a', { href: back.href, class: 'btn' }, back.text);
 }
 
 export const detail = {
@@ -281,7 +303,7 @@ export const detail = {
         confirmLabel: 'Fahrt löschen',
         onConfirm: async () => {
           await api(`/api/rides/${s.id}`, { method: 'DELETE' });
-          location.hash = '#/history';
+          location.hash = backTarget(location.hash).href;
         },
       });
     }
@@ -316,6 +338,7 @@ export const detail = {
       cadence.update(cadMax);
       chartSvg.append(svg('polyline', { class: 'trace rpm', 'vector-effect': 'non-scaling-stroke', points: tracePath(pointsFor(points, 'rpm'), 'rpm', total, CHART_W, CHART_H, cadMax) }));
       const bySource = pulseBySource(d.samples);
+      const route = routeSummary(d);
       // With a strap the ear clip's pulse is drawn too, dashed, for comparing.
       if (bySource.strap && bySource.cockpit) {
         chartSvg.append(svg('polyline', { class: 'trace pulse pulse-cockpit', 'vector-effect': 'non-scaling-stroke', points: tracePath(pointsFor(points, 'cockpit'), 'cockpit', total, CHART_W, CHART_H, max) }));
@@ -374,11 +397,10 @@ export const detail = {
       deleteHint = el('span', { class: 'muted delete-hint', hidden: true }, 'Fahrt läuft noch');
       holder.replaceChildren(
         el('p', { class: 'muted ride-title' }, who ? `${who} · ` : '', rideTitle(s), ' ', titleBadge),
-        summaryGrid(s, bySource),
+        ...(route && !route.complete ? [el('p', { class: 'muted route-progress' }, `bis km ${decimal1(route.km)} von ${decimal1(route.of)}`)] : []),
+        summaryGrid(s, bySource, route),
         chartTile,
         recoveryList,
-        el('div', { class: 'actions' },
-          el('button', { type: 'button', class: 'btn', disabled: true }, 'Export (kommt später)')),
         el('div', { class: 'actions danger-zone' }, deleteBtn, deleteHint));
       updateBadge();
     }

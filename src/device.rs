@@ -43,9 +43,15 @@ pub enum DeviceEvent {
     Key(KeyInput),
 }
 
+/// Requests from the handle to the device task.
+enum DeviceCommand {
+    Power(u16),
+    Handshake,
+}
+
 #[derive(Clone)]
 pub struct DeviceHandle {
-    commands: mpsc::UnboundedSender<u16>,
+    commands: mpsc::UnboundedSender<DeviceCommand>,
     events: broadcast::Sender<DeviceEvent>,
     monitor: Monitor,
 }
@@ -53,7 +59,14 @@ pub struct DeviceHandle {
 impl DeviceHandle {
     /// Queues a power setting; it is sent in the next poll cycle.
     pub fn set_power(&self, watts: u16) {
-        let _ = self.commands.send(watts);
+        let _ = self.commands.send(DeviceCommand::Power(watts));
+    }
+
+    /// Makes the next poll cycle repeat CM, ID and VE, even if the link is up.
+    /// `Connected` is announced again once the ID is known. Lost if no
+    /// connection is up, since a new connection does the handshake anyway.
+    pub fn handshake(&self) {
+        let _ = self.commands.send(DeviceCommand::Handshake);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DeviceEvent> {
@@ -112,7 +125,7 @@ async fn run(
     open: impl Fn() -> OpenFuture,
     poll: Duration,
     retry_delay: Duration,
-    mut commands: mpsc::UnboundedReceiver<u16>,
+    mut commands: mpsc::UnboundedReceiver<DeviceCommand>,
     events: broadcast::Sender<DeviceEvent>,
     monitor: Monitor,
 ) {
@@ -170,7 +183,9 @@ async fn run(
             tokio::select! {
                 _ = &mut sleep => break,
                 cmd = commands.recv() => match cmd {
-                    Some(w) => pending_power = Some(w),
+                    Some(DeviceCommand::Power(w)) => pending_power = Some(w),
+                    // A new connection does the handshake anyway.
+                    Some(DeviceCommand::Handshake) => {}
                     None => return,
                 },
             }
@@ -245,7 +260,7 @@ impl Conn {
 async fn session(
     Opened { link, modem }: Opened,
     poll: Duration,
-    commands: &mut mpsc::UnboundedReceiver<u16>,
+    commands: &mut mpsc::UnboundedReceiver<DeviceCommand>,
     pending_power: &mut Option<u16>,
     events: &broadcast::Sender<DeviceEvent>,
     monitor: &Monitor,
@@ -329,10 +344,10 @@ impl KeySampler<'_> {
     }
 }
 
-/// A reply to `ID` or `VE`: the first line that is no `ACK` and no status line.
+/// A reply to `ID` or `VE`: the first line that is no `ACK`, no `RUN` and no status line.
 fn other_reply(line: &str) -> Option<String> {
     let l = line.trim();
-    (!l.is_empty() && l != "ACK" && parse_status(l).is_err()).then(|| l.to_string())
+    (!l.is_empty() && l != "ACK" && l != "RUN" && parse_status(l).is_err()).then(|| l.to_string())
 }
 
 /// German, as shown on the service page.
@@ -352,7 +367,7 @@ fn key_text(ev: KeyEvent) -> String {
 async fn cycles(
     conn: &mut Conn,
     poll: Duration,
-    commands: &mut mpsc::UnboundedReceiver<u16>,
+    commands: &mut mpsc::UnboundedReceiver<DeviceCommand>,
     pending_power: &mut Option<u16>,
     events: &broadcast::Sender<DeviceEvent>,
     connected: &mut bool,
@@ -366,7 +381,8 @@ async fn cycles(
         interval.tick().await;
         loop {
             match commands.try_recv() {
-                Ok(w) => *pending_power = Some(w),
+                Ok(DeviceCommand::Power(w)) => *pending_power = Some(w),
+                Ok(DeviceCommand::Handshake) => pc_mode = false,
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return Ok(End::Shutdown),
             }
@@ -374,7 +390,12 @@ async fn cycles(
 
         if !pc_mode {
             conn.send(Command::PcMode).await?;
-            if conn.wait(CM_TIMEOUT, |l| (l.trim() == "ACK").then_some(())).await?.is_some() {
+            // An Ergoracer GT answers `RUN` while a training runs; it is PC mode all the same.
+            if conn
+                .wait(CM_TIMEOUT, |l| matches!(l.trim(), "ACK" | "RUN").then_some(()))
+                .await?
+                .is_some()
+            {
                 pc_mode = true;
                 conn.send(Command::Id).await?;
                 id = conn
@@ -604,6 +625,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_sends_cm_id_ve_again() {
+        let (client, peer) = tokio::io::duplex(1024);
+        let log = Log::default();
+        let _peer = fake_peer(peer, Some(GOOD_ST), log.clone());
+        let h = spawn_device_with(once_opener(client), POLL, FAST_RETRY);
+        let mut rx = h.subscribe();
+        wait_for(&mut rx, WAIT, |e| matches!(e, DeviceEvent::Status(_))).await;
+        h.handshake();
+        wait_for(&mut rx, WAIT, |e| matches!(e, DeviceEvent::Connected { id } if id == "AX1S")).await;
+        let log = log.lock().unwrap();
+        for cmd in ["CM", "ID", "VE"] {
+            assert_eq!(log.iter().filter(|l| *l == cmd).count(), 2, "{cmd}: {log:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn handshake_sends_no_rs_and_id_once() {
         let (client, peer) = tokio::io::duplex(1024);
         let log = Log::default();
@@ -618,6 +655,55 @@ mod tests {
         assert_eq!(log.iter().filter(|l| *l == "ID").count(), 1, "{log:?}");
         assert_eq!(log.iter().filter(|l| *l == "CM").count(), 1, "{log:?}");
         assert_eq!(log.iter().filter(|l| *l == "VE").count(), 1, "{log:?}");
+    }
+
+    /// Ergoracer GT: answers `CM` with `RUN` while a training runs.
+    #[tokio::test]
+    async fn cm_answered_with_run_counts_as_pc_mode() {
+        let (client, peer) = tokio::io::duplex(1024);
+        let log = Log::default();
+        let log2 = log.clone();
+        tokio::spawn(async move {
+            let mut peer = peer;
+            let mut reader = LineReader::new();
+            let mut buf = [0u8; 64];
+            loop {
+                let n = match peer.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                for line in reader.push(&buf[..n]) {
+                    log2.lock().unwrap().push(line.clone());
+                    let reply: &[u8] = match line.as_str() {
+                        "CM" => b"RUN\r\n",
+                        "ID" => b"SD4S0441\r\n",
+                        "VE" => b"104\r\n",
+                        "ST" => GOOD_ST,
+                        _ => continue,
+                    };
+                    if peer.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let h = spawn_device_with(once_opener(client), POLL, FAST_RETRY);
+        let mut rx = h.subscribe();
+        for _ in 0..5 {
+            wait_for(&mut rx, WAIT, |e| matches!(e, DeviceEvent::Status(_))).await;
+        }
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.iter().filter(|l| *l == "CM").count(), 1, "{log:?}");
+            assert_eq!(log.iter().filter(|l| *l == "ID").count(), 1, "{log:?}");
+            assert_eq!(log.iter().filter(|l| *l == "VE").count(), 1, "{log:?}");
+        }
+        let info = h.monitor().info();
+        assert_eq!(info.id.as_deref(), Some("SD4S0441"));
+        assert_eq!(info.firmware.as_deref(), Some("104"));
+        let history = h.monitor().history();
+        assert!(history.iter().any(|e| e.kind == TraceKind::Received && e.text == "RUN"), "{history:?}");
+        assert!(!history.iter().any(|e| e.kind == TraceKind::Discarded && e.text == "RUN"), "{history:?}");
     }
 
     /// A peer that answers CM, ID and ST (after `before_st`) but never VE.

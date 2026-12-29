@@ -6,6 +6,7 @@
 //! Wiring: `RideManager::with_modem_keys(spawn_device(url, poll), db, modem_keys)`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -15,14 +16,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, MissedTickBehavior, sleep_until, timeout_at};
 
-use crate::db::{BackupInfo, Db, Recovery, RestoreError, RideSummary};
+use crate::db::{BackupInfo, Db, NewFunctionTest, ROUTE_PROFILE_STEP_M, Recovery, RestoreError, RideSummary};
 use crate::device::{DeviceEvent, DeviceHandle};
 use crate::elevation::{self, ElevationParams, ElevationPreview, ElevationTrack};
+use crate::functest::{FunctestView, FunctionTest, TestInput, TestOutput, Timing};
+use crate::functest_report::{LogHeader, ProtocolLog, Report, summarize};
 use crate::key_actions::{KeyAction, KeyActions, KeyInput};
+use crate::monitor::{TraceEntry, now_ms};
 use crate::program::{FlatSegment, Program};
 use crate::protocol::{DeviceLimits, Status};
 use crate::recovery::{RecoveryResult, RecoveryTracker, RecoveryView, STRAP_RECOVERY, StrapRecovery};
-use crate::session::{Input, Output, Phase, Sample, Session, SessionView};
+use crate::session::{Input, Output, Phase, RouteSettings, Sample, Session, SessionView};
 use crate::strap::{Choice, StrapHub, StrapState, choose_strap};
 
 /// How long a finished session keeps enforcing the minimum load at most.
@@ -46,8 +50,8 @@ pub struct LiveView {
     pub ride: Option<RideLive>,
     /// Set when the last storage write failed, cleared by the next successful one.
     pub storage_error: Option<String>,
-    /// Shared by all clients; kept across rides.
-    pub chart_view: ChartView,
+    /// Counts LEFT short presses; each device decides whether it follows.
+    pub view_step: u32,
     /// LEFT is held long enough that the ride stops if it stays held.
     pub stop_hold: bool,
     /// Whether the key channel is up (bridge key port connected, or own serial port open);
@@ -65,15 +69,10 @@ pub struct LiveView {
     pub strap_recovery: Option<RecoveryView>,
     /// A strap recovery measurement can be started now.
     pub recovery_available: bool,
-}
-
-/// Which chart the clients show, toggled by LEFT or `UiCommand::ToggleView`.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ChartView {
-    #[default]
-    Normal,
-    Big,
+    /// Set while a function test runs.
+    pub functest: Option<FunctestView>,
+    /// Id of the function test stored last, so the UI can load its verdict.
+    pub functest_done: Option<i64>,
 }
 
 /// The history of a ride is loaded from storage; live views add one sample
@@ -82,14 +81,19 @@ pub enum ChartView {
 pub struct RideLive {
     pub ride_id: i64,
     pub person_id: i64,
+    pub program_id: Option<i64>,
     pub program_name: Option<String>,
+    /// `None` for a free ride and on a route.
     pub segments: Option<Vec<FlatSegment>>,
     pub session: SessionView,
-    /// Modelled height after the last sample, in metres.
+    /// Modelled height after the last sample, in metres; on a route the route's height
+    /// (and gain) at the virtual position.
     pub elevation_m: f64,
     pub elevation_gain_m: f64,
     /// The program's profile if ridden on target; `None` for a free ride.
     pub elevation_preview: Option<ElevationPreview>,
+    /// The rider's flat-ground wattage, for colouring the chart.
+    pub flat_watts: u16,
 }
 
 /// `ride_id`, if given, must match the running ride; otherwise the command is ignored.
@@ -98,6 +102,18 @@ pub struct RideLive {
 pub enum UiCommand {
     Adjust {
         delta: i16,
+        #[serde(default)]
+        ride_id: Option<i64>,
+    },
+    /// Route only: gears up (positive) or down.
+    Shift {
+        delta: i8,
+        #[serde(default)]
+        ride_id: Option<i64>,
+    },
+    /// Route only: the difficulty in percent for the rest of this ride.
+    Difficulty {
+        pct: u8,
         #[serde(default)]
         ride_id: Option<i64>,
     },
@@ -110,10 +126,6 @@ pub enum UiCommand {
         ride_id: Option<i64>,
     },
     Stop {
-        #[serde(default)]
-        ride_id: Option<i64>,
-    },
-    ToggleView {
         #[serde(default)]
         ride_id: Option<i64>,
     },
@@ -133,7 +145,20 @@ pub enum StartError {
     UnknownPerson,
     #[error("Unbekanntes Programm")]
     UnknownProgram,
+    #[error("Es läuft gerade ein Funktionstest")]
+    TestRunning,
     /// Also returned if the event task is gone (see `stopped`).
+    #[error("Speicherfehler: {0}")]
+    Storage(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum FunctestError {
+    #[error("Es läuft gerade eine Fahrt")]
+    RideRunning,
+    #[error("Es läuft bereits ein Funktionstest")]
+    AlreadyRunning,
+    /// Returned if the event task is gone.
     #[error("Speicherfehler: {0}")]
     Storage(String),
 }
@@ -157,6 +182,14 @@ enum Msg {
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+    StartFunctest {
+        extras: bool,
+        connection: String,
+        /// Boxed: it is large next to the other messages.
+        timing: Box<Timing>,
+        reply: oneshot::Sender<Result<(), FunctestError>>,
+    },
+    AbortFunctest,
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -192,6 +225,8 @@ enum DbWrite {
     Remove { target: Target, reply: oneshot::Sender<Result<(), DeleteError>> },
     /// Answered once all earlier writes are done.
     Flush(oneshot::Sender<()>),
+    /// On success the new id goes to the writer's `stored` channel.
+    AddFunctionTest { test: Box<NewFunctionTest> },
 }
 
 #[derive(Clone)]
@@ -233,6 +268,7 @@ impl RideManager {
         let (tx, rx) = mpsc::unbounded_channel();
         let (writer, writes) = mpsc::unbounded_channel();
         let (results_tx, results) = mpsc::unbounded_channel();
+        let (stored_tx, stored) = mpsc::unbounded_channel();
         let initial = LiveView {
             connected: false,
             device_id: None,
@@ -240,7 +276,7 @@ impl RideManager {
             recovery: None,
             ride: None,
             storage_error: None,
-            chart_view: ChartView::Normal,
+            view_step: 0,
             stop_hold: false,
             keypad: false,
             data_epoch: first_data_epoch(),
@@ -249,11 +285,13 @@ impl RideManager {
             strap_note: None,
             strap_recovery: None,
             recovery_available: false,
+            functest: None,
+            functest_done: None,
         };
         let data_epoch = initial.data_epoch;
         let (view_tx, view) = watch::channel(initial);
         let events = device.subscribe();
-        tokio::spawn(write_loop(db.clone(), writes, results_tx));
+        tokio::spawn(write_loop(db.clone(), writes, results_tx, stored_tx));
         let task = Task {
             device,
             db,
@@ -270,7 +308,7 @@ impl RideManager {
             modem_keys,
             keys: KeyActions::default(),
             keys_t0: Instant::now(),
-            chart_view: ChartView::Normal,
+            view_step: 0,
             stop_hold: false,
             keypad: false,
             data_epoch,
@@ -280,8 +318,10 @@ impl RideManager {
             strap_target: None,
             cockpit_recovery: false,
             recovery_t0: Instant::now(),
+            functest: None,
+            functest_done: None,
         };
-        tokio::spawn(task.run(rx, events, results));
+        tokio::spawn(task.run(rx, events, results, stored));
         Self { tx, view, straps }
     }
 
@@ -334,6 +374,44 @@ impl RideManager {
         rx.await.map_err(|_| stopped())?
     }
 
+    /// Starts the guided function test. Refused while a ride runs; ends a finished ride's
+    /// trailing session. While it runs, only the test controls the device.
+    /// `connection`: how the device is attached, for the protocol's header.
+    pub async fn start_functest(&self, extras: bool, connection: String) -> Result<(), FunctestError> {
+        self.start_functest_timed(extras, connection, Timing::REAL).await
+    }
+
+    /// As `start_functest`, with other step times.
+    #[cfg(test)]
+    pub async fn start_functest_with(
+        &self,
+        extras: bool,
+        connection: String,
+        timing: Timing,
+    ) -> Result<(), FunctestError> {
+        self.start_functest_timed(extras, connection, timing).await
+    }
+
+    async fn start_functest_timed(
+        &self,
+        extras: bool,
+        connection: String,
+        timing: Timing,
+    ) -> Result<(), FunctestError> {
+        let stopped = || FunctestError::Storage("Fahrtverwaltung ist beendet".into());
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Msg::StartFunctest { extras, connection, timing: Box::new(timing), reply })
+            .map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Aborts the running function test: it sets the minimum and stores what it has.
+    /// Ignored without one.
+    pub fn abort_functest(&self) {
+        let _ = self.tx.send(Msg::AbortFunctest);
+    }
+
     /// Ignored when no ride is running or `ride_id` doesn't match it.
     pub fn command(&self, cmd: UiCommand) {
         let _ = self.tx.send(Msg::Command(cmd));
@@ -366,11 +444,32 @@ async fn write_loop(
     db: Db,
     mut writes: mpsc::UnboundedReceiver<DbWrite>,
     results: mpsc::UnboundedSender<Option<String>>,
+    stored: mpsc::UnboundedSender<i64>,
 ) {
     while let Some(write) = writes.recv().await {
         let write = match write {
             DbWrite::Flush(done) => {
                 let _ = done.send(());
+                continue;
+            }
+            DbWrite::AddFunctionTest { test } => {
+                let db = db.clone();
+                let error = match spawn_blocking(move || db.add_function_test(&test)).await {
+                    Ok(Ok(id)) => {
+                        tracing::info!(id, "function test stored");
+                        let _ = stored.send(id);
+                        None
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("storing function test failed: {e:#}");
+                        Some(format!("{e:#}"))
+                    }
+                    Err(e) => {
+                        tracing::warn!("storage write panicked: {e}");
+                        Some(e.to_string())
+                    }
+                };
+                let _ = results.send(error);
                 continue;
             }
             DbWrite::Remove { target, reply } => {
@@ -408,7 +507,9 @@ async fn write_loop(
                 (summary.id, "finishing ride", db.finish_ride(summary.id, &summary))
             }
             DbWrite::Delete { ride_id } => (ride_id, "deleting empty ride", db.delete_ride(ride_id).map(|_| ())),
-            DbWrite::Flush(_) | DbWrite::Remove { .. } => unreachable!("handled above"),
+            DbWrite::Flush(_) | DbWrite::Remove { .. } | DbWrite::AddFunctionTest { .. } => {
+                unreachable!("handled above")
+            }
         })
         .await;
         let error = match result {
@@ -491,6 +592,7 @@ struct ActiveRide {
     /// Time of Start, replaced by the time the session first became active.
     started_at: i64,
     active_seen: bool,
+    program_id: Option<i64>,
     program_name: Option<String>,
     segments: Option<Vec<FlatSegment>>,
     session: Session,
@@ -520,6 +622,34 @@ struct Trailing {
     since: Instant,
 }
 
+/// A running function test with its raw-traffic subscription and protocol.
+struct FunctestRun {
+    test: FunctionTest,
+    /// Base for the test's `at`.
+    t0: Instant,
+    log: ProtocolLog,
+    /// Subscribed before the test's first command; `None` once the monitor is gone.
+    traces: Option<broadcast::Receiver<TraceEntry>>,
+    /// Wall clock at the start; base of the protocol's relative times.
+    started_unix_ms: i64,
+    connection: String,
+    extras: bool,
+}
+
+impl FunctestRun {
+    fn rel_ms(&self, at_ms: i64) -> i64 {
+        at_ms - self.started_unix_ms
+    }
+}
+
+/// The next raw-traffic entry of the running test; never ready without one.
+async fn next_trace(run: &mut Option<FunctestRun>) -> Result<TraceEntry, RecvError> {
+    match run.as_mut().and_then(|r| r.traces.as_mut()) {
+        Some(traces) => traces.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The last ride that was kept, for a recovery measurement right after it.
 struct LastRide {
     ride_id: i64,
@@ -547,7 +677,7 @@ struct Task {
     keys: KeyActions,
     /// Base for the key actions' time.
     keys_t0: Instant,
-    chart_view: ChartView,
+    view_step: u32,
     stop_hold: bool,
     keypad: bool,
     data_epoch: u32,
@@ -561,6 +691,10 @@ struct Task {
     cockpit_recovery: bool,
     /// Base for the strap recovery measurement's time.
     recovery_t0: Instant,
+    /// The other operating mode: while set, no ride runs and only the test sends power.
+    functest: Option<FunctestRun>,
+    /// Id of the function test stored last.
+    functest_done: Option<i64>,
 }
 
 impl Task {
@@ -569,6 +703,7 @@ impl Task {
         mut rx: mpsc::UnboundedReceiver<Msg>,
         mut events: broadcast::Receiver<DeviceEvent>,
         mut results: mpsc::UnboundedReceiver<Option<String>>,
+        mut stored: mpsc::UnboundedReceiver<i64>,
     ) {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -589,13 +724,22 @@ impl Task {
                     Some(Msg::Restore { src, reply }) => {
                         let _ = reply.send(self.restore(src).await);
                     }
+                    Some(Msg::StartFunctest { extras, connection, timing, reply }) => {
+                        let _ = reply.send(self.start_functest(extras, connection, *timing));
+                    }
+                    Some(Msg::AbortFunctest) => self.functest_input(TestInput::Abort),
                     Some(Msg::Shutdown { reply }) => {
+                        // A running test aborts first: it sets the minimum and is stored.
+                        self.functest_input(TestInput::Abort);
                         self.shutdown().await;
                         let _ = reply.send(());
                         return;
                     }
                     None => return,
                 },
+                // Only active during a function test: a status's own raw line goes into the
+                // protocol before the marks it causes.
+                entry = next_trace(&mut self.functest) => self.functest_trace(entry),
                 ev = events.recv() => match ev {
                     Ok(ev) => self.device_event(ev),
                     Err(RecvError::Lagged(n)) => {
@@ -609,6 +753,7 @@ impl Task {
                 _ = tick.tick() => {
                     self.feed(|t0| Input::Tick { at: t0.elapsed() });
                     self.strap_tick();
+                    self.functest_input(TestInput::Tick);
                 }
                 // A new strap state is published below.
                 Ok(()) = strap_states.changed() => {}
@@ -618,6 +763,7 @@ impl Task {
                     self.key_actions(actions);
                 }
                 Some(error) = results.recv() => self.storage_error = error,
+                Some(id) = stored.recv() => self.functest_done = Some(id),
             }
             self.publish();
         }
@@ -650,6 +796,9 @@ impl Task {
     async fn restore(&mut self, src: PathBuf) -> Result<BackupInfo, RestoreError> {
         if self.ride.is_some() {
             return Err(RestoreError::RideRunning);
+        }
+        if self.functest.is_some() {
+            return Err(RestoreError::TestRunning);
         }
         self.flush().await;
         let db = self.db.clone();
@@ -724,11 +873,14 @@ impl Task {
         if self.ride.is_some() {
             return Err(StartError::AlreadyRunning);
         }
+        if self.functest.is_some() {
+            return Err(StartError::TestRunning);
+        }
         // A delete accepted just before must be done, or the person could vanish under the ride.
         self.flush().await;
         let db = self.db.clone();
         let started_at = unix_now();
-        let (ride_id, program, params, straps) = spawn_blocking(move || {
+        let (ride_id, program, route, params, straps) = spawn_blocking(move || {
             let storage = |e: anyhow::Error| StartError::Storage(e.to_string());
             let persons = db.list_persons().map_err(storage)?;
             let Some(person) = persons.iter().find(|p| p.id == person_id) else {
@@ -744,9 +896,18 @@ impl Task {
                     Some(db.get_program(id).map_err(storage)?.ok_or(StartError::UnknownProgram)?)
                 }
             };
+            // A route rides on its geometry; the ride keeps only its height profile.
+            let route = match (&program, program_id) {
+                (Some(p), Some(id)) if p.is_route() => {
+                    Some(Arc::new(db.get_route_track(id).map_err(storage)?.ok_or(StartError::UnknownProgram)?))
+                }
+                _ => None,
+            };
+            let profile = route.as_ref().map(|r| r.profile(ROUTE_PROFILE_STEP_M));
             // The ride's live parameters are the very snapshot that was stored.
-            let (ride_id, params) = db.start_ride(person_id, program.as_ref(), started_at).map_err(storage)?;
-            Ok((ride_id, program, params, straps))
+            let (ride_id, params) =
+                db.start_ride(person_id, program.as_ref(), started_at, profile.as_deref()).map_err(storage)?;
+            Ok((ride_id, program, route, params, straps))
         })
         .await
         .map_err(|e| StartError::Storage(e.to_string()))??;
@@ -755,9 +916,19 @@ impl Task {
         self.trailing = None;
         // A key held before the start must not act on the new ride.
         self.keys = KeyActions::default();
-        let segments = program.as_ref().map(Program::expand);
-        let preview = segments.as_deref().map(|s| elevation::preview(&params, s));
-        let mut session = Session::new(segments.clone(), DeviceLimits::default());
+        let limits = DeviceLimits::default();
+        let (segments, preview, mut session) = match (route, program.as_ref().and_then(|p| p.route)) {
+            (Some(route), Some(info)) => {
+                let settings = RouteSettings { difficulty_pct: info.difficulty_pct, curve_max_deg: info.curve_max_deg };
+                (None, None, Session::with_route(route, settings, params.weight_kg, limits))
+            }
+            // A route never goes through `Session::new`: without segments of its own it would end at once.
+            _ => {
+                let segments = program.as_ref().map(Program::expand);
+                let preview = segments.as_deref().map(|s| elevation::preview(&params, s));
+                (segments.clone(), preview, Session::new(segments, limits))
+            }
+        };
         // The session only learns about the connection through `Input::Connected`.
         let connect = self.connected.then(|| session.handle(Input::Connected));
         tracing::info!(ride_id, person_id, "ride started");
@@ -766,6 +937,7 @@ impl Task {
             person_id,
             started_at,
             active_seen: false,
+            program_id,
             program_name: program.map(|p| p.name),
             segments,
             session,
@@ -782,7 +954,6 @@ impl Task {
         Ok(ride_id)
     }
 
-    /// `ToggleView` maps to no session input.
     fn command(&mut self, cmd: UiCommand) {
         let (input, ride_id) = match cmd {
             UiCommand::RecoveryStart { ride_id } => {
@@ -802,11 +973,12 @@ impl Task {
                 }
                 return;
             }
-            UiCommand::Adjust { delta, ride_id } => (Some(Input::Adjust(delta)), ride_id),
-            UiCommand::Pause { ride_id } => (Some(Input::Pause), ride_id),
-            UiCommand::Resume { ride_id } => (Some(Input::Resume), ride_id),
-            UiCommand::Stop { ride_id } => (Some(Input::Stop), ride_id),
-            UiCommand::ToggleView { ride_id } => (None, ride_id),
+            UiCommand::Adjust { delta, ride_id } => (Input::Adjust(delta), ride_id),
+            UiCommand::Shift { delta, ride_id } => (Input::Shift(delta), ride_id),
+            UiCommand::Difficulty { pct, ride_id } => (Input::Difficulty(pct), ride_id),
+            UiCommand::Pause { ride_id } => (Input::Pause, ride_id),
+            UiCommand::Resume { ride_id } => (Input::Resume, ride_id),
+            UiCommand::Stop { ride_id } => (Input::Stop, ride_id),
         };
         let Some(ride) = &mut self.ride else {
             tracing::debug!(?cmd, "command without a ride ignored");
@@ -816,29 +988,24 @@ impl Task {
             tracing::debug!(?cmd, active = ride.ride_id, "command for another ride ignored");
             return;
         }
-        match input {
-            Some(input) => {
-                let out = ride.session.handle(input);
-                self.apply(out);
-            }
-            None if ride.session.phase() == Phase::Finished => {}
-            None => self.toggle_view(),
-        }
+        let out = ride.session.handle(input);
+        self.apply(out);
     }
 
-    fn toggle_view(&mut self) {
-        self.chart_view = match self.chart_view {
-            ChartView::Normal => ChartView::Big,
-            ChartView::Big => ChartView::Normal,
-        };
+    fn step_view(&mut self) {
+        self.view_step = self.view_step.wrapping_add(1);
     }
 
     /// Key inputs from the bridge and from the serial port end up here.
+    /// During a function test the key events go to the test instead of the key actions.
     fn key(&mut self, input: KeyInput) {
         if let KeyInput::Connected(connected) = input {
             self.keypad = connected;
         }
-        self.key_input(input);
+        match input {
+            KeyInput::Event(event) if self.functest.is_some() => self.functest_input(TestInput::Key(event)),
+            input => self.key_input(input),
+        }
     }
 
     fn key_input(&mut self, input: KeyInput) {
@@ -846,19 +1013,23 @@ impl Task {
         self.key_actions(actions);
     }
 
-    /// Applies key actions like the matching commands. Without a running ride they are
-    /// dropped, except hiding the stop hint.
+    /// Applies key actions like the matching commands; up and down shift gears on a route.
+    /// Without a running ride they are dropped, except hiding the stop hint.
     fn key_actions(&mut self, actions: Vec<KeyAction>) {
         for action in actions {
             let phase = self.ride.as_ref().map(|r| r.session.phase()).filter(|&p| p != Phase::Finished);
+            let on_route = self.ride.as_ref().is_some_and(|r| r.session.view().route.is_some());
             match (action, phase) {
                 (KeyAction::StopHint(false), _) => self.stop_hold = false,
                 (_, None) => tracing::debug!(?action, "key action without a ride ignored"),
                 (KeyAction::StopHint(true), _) => self.stop_hold = true,
+                (KeyAction::Adjust(delta), _) if on_route => {
+                    self.command(UiCommand::Shift { delta: delta.signum() as i8, ride_id: None })
+                }
                 (KeyAction::Adjust(delta), _) => self.command(UiCommand::Adjust { delta, ride_id: None }),
                 (KeyAction::TogglePause, Some(Phase::Paused)) => self.command(UiCommand::Resume { ride_id: None }),
                 (KeyAction::TogglePause, _) => self.command(UiCommand::Pause { ride_id: None }),
-                (KeyAction::ToggleView, _) => self.toggle_view(),
+                (KeyAction::ToggleView, _) => self.step_view(),
                 (KeyAction::Stop, _) => self.command(UiCommand::Stop { ride_id: None }),
             }
         }
@@ -870,10 +1041,11 @@ impl Task {
             DeviceEvent::Key(_) => {}
             DeviceEvent::Connected { id } => {
                 // A repeated `Connected` only brings the id.
-                self.device_id = (!id.is_empty()).then_some(id);
+                self.device_id = (!id.is_empty()).then(|| id.clone());
                 if !self.connected {
                     self.connect();
                 }
+                self.functest_input(TestInput::Connected { id });
             }
             DeviceEvent::Disconnected { .. } => {
                 self.connected = false;
@@ -882,10 +1054,14 @@ impl Task {
                 self.recovery.reset();
                 self.cockpit_recovery = false;
                 self.feed(|_| Input::Disconnected);
+                self.functest_input(TestInput::Disconnected);
             }
             DeviceEvent::Status(status) => {
                 self.last = Some(status);
-                if let Some(result) = self.recovery.update(&status) {
+                // The function test watches the cockpit's recovery itself; nothing is stored.
+                if let Some(result) = self.recovery.update(&status)
+                    && self.functest.is_none()
+                {
                     self.store_recovery(result);
                 }
                 // A status proves the connection even if `Connected` was missed (lag).
@@ -897,10 +1073,11 @@ impl Task {
                 // The session sees the recovery status first, so it pauses without a
                 // power command; the hold then keeps it paused.
                 self.feed(|t0| Input::Status { status, at: t0.elapsed() });
-                if entered_recovery && !self.strap_recovery.is_measuring() {
+                if entered_recovery && !self.strap_recovery.is_measuring() && self.functest.is_none() {
                     self.start_strap_recovery();
                 }
                 self.strap_tick();
+                self.functest_input(TestInput::Status(status));
             }
         }
     }
@@ -938,8 +1115,10 @@ impl Task {
     }
 
     /// A strap gives a pulse, none is measured yet, and there is a ride to store it with.
+    /// Never during a function test.
     fn recovery_available(&self) -> bool {
-        self.recovery_ride().is_some() && !self.strap_recovery.is_measuring() && self.strap_pulse().is_some()
+        self.functest.is_none()
+            && self.recovery_ride().is_some() && !self.strap_recovery.is_measuring() && self.strap_pulse().is_some()
     }
 
     /// Starts the server's measurement with the strap's pulse as P1 and holds the ride.
@@ -1026,11 +1205,11 @@ impl Task {
         let _ = self.writer.send(DbWrite::AddRecovery { ride_id, recovery });
     }
 
-    /// Without a session in charge, the device is set to the minimum: it may still hold
-    /// a program load from before a restart.
+    /// Without a session or a function test in charge, the device is set to the minimum:
+    /// it may still hold a program load from before a restart.
     fn connect(&mut self) {
         self.connected = true;
-        if self.ride.is_none() && self.trailing.is_none() {
+        if self.ride.is_none() && self.trailing.is_none() && self.functest.is_none() {
             self.device.set_power(DeviceLimits::default().min);
         }
         self.feed(|_| Input::Connected);
@@ -1101,6 +1280,7 @@ impl Task {
                 id: ride.ride_id,
                 person_id: ride.person_id,
                 program_name: ride.program_name,
+                program_id: ride.program_id,
                 started_at: ride.started_at,
                 ride_secs: view.ride_secs,
                 avg_watts: ride.stats.avg_watts(),
@@ -1114,10 +1294,11 @@ impl Task {
                 avg_rpm: ride.stats.avg_rpm(),
                 max_rpm: ride.stats.max_rpm(),
                 // `finish_ride` keeps the stored snapshot and recomputes the gain from the
-                // samples; the live gain is its fallback.
+                // samples; the live gain is its fallback. On a route it takes the route's
+                // climbing up to the reached position as it is.
                 weight_kg: ride.params.weight_kg,
                 flat_watts: ride.params.flat_watts,
-                elevation_gain_m: ride.elevation.gain_m(),
+                elevation_gain_m: view.route.as_ref().map_or_else(|| ride.elevation.gain_m(), |r| r.gain_m),
             };
             tracing::info!(ride_id = ride.ride_id, secs = view.ride_secs, "ride finished");
             let _ = self.writer.send(DbWrite::Finish { summary });
@@ -1131,16 +1312,151 @@ impl Task {
         self.trailing = Some(Trailing { session: ride.session, t0: ride.t0, since: Instant::now() });
     }
 
+    /// See `RideManager::start_functest`.
+    fn start_functest(&mut self, extras: bool, connection: String, timing: Timing) -> Result<(), FunctestError> {
+        if self.ride.is_some() {
+            return Err(FunctestError::RideRunning);
+        }
+        if self.functest.is_some() {
+            return Err(FunctestError::AlreadyRunning);
+        }
+        // The test sets the power itself from now on.
+        self.trailing = None;
+        // A key held before the start must not act later.
+        self.keys = KeyActions::default();
+        self.stop_hold = false;
+        // Before the first command, so the protocol misses nothing.
+        let traces = self.device.monitor().subscribe();
+        tracing::info!(extras, %connection, "function test started");
+        self.functest = Some(FunctestRun {
+            test: FunctionTest::new(extras, self.keypad, timing),
+            t0: Instant::now(),
+            log: ProtocolLog::new(),
+            traces: Some(traces),
+            started_unix_ms: now_ms(),
+            connection,
+            extras,
+        });
+        self.functest_done = None;
+        // Hands out the test's first marks.
+        self.functest_input(TestInput::Tick);
+        Ok(())
+    }
+
+    /// Feeds the running function test, if any, and applies its output.
+    fn functest_input(&mut self, input: TestInput) {
+        let Some(run) = &mut self.functest else { return };
+        let out = run.test.handle(input, run.t0.elapsed());
+        self.functest_output(out);
+    }
+
+    /// Writes a raw-traffic entry to the protocol and hands it to the test.
+    fn functest_trace(&mut self, entry: Result<TraceEntry, RecvError>) {
+        let Some(run) = &mut self.functest else { return };
+        match entry {
+            Ok(entry) => {
+                run.log.trace(run.rel_ms(entry.at_ms), &entry.kind, &entry.text);
+                self.functest_input(TestInput::Trace { kind: entry.kind, text: entry.text });
+            }
+            Err(RecvError::Lagged(missed)) => {
+                tracing::warn!(missed, "function test lagged behind the raw traffic");
+                let rel = run.rel_ms(now_ms());
+                run.log.gap(rel, missed);
+            }
+            Err(RecvError::Closed) => run.traces = None,
+        }
+    }
+
+    fn functest_output(&mut self, out: TestOutput) {
+        let Some(run) = &mut self.functest else { return };
+        let rel = run.rel_ms(now_ms());
+        for mark in &out.marks {
+            run.log.mark(rel, mark);
+        }
+        if let Some(watts) = out.power {
+            self.device.set_power(watts);
+        }
+        if out.handshake {
+            self.device.handshake();
+        }
+        if out.done {
+            self.finish_functest();
+        }
+    }
+
+    /// Queues the finished test for storage; its session keeps the minimum as a trailing
+    /// session, or the minimum is set directly if it never had one.
+    fn finish_functest(&mut self) {
+        let Some(mut run) = self.functest.take() else { return };
+        // A cockpit measurement cut off by the test must not complete afterwards and be
+        // stored for the ride before it.
+        self.recovery.reset();
+        self.cockpit_recovery = false;
+        // The raw lines still queued belong to the test, often the status that ended it.
+        while let Some(traces) = &mut run.traces {
+            match traces.try_recv() {
+                Ok(entry) => run.log.trace(run.rel_ms(entry.at_ms), &entry.kind, &entry.text),
+                Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                    let rel = run.rel_ms(now_ms());
+                    run.log.gap(rel, missed);
+                }
+                Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        let info = self.device.monitor().info();
+        let report = run.test.report().cloned().unwrap_or_else(|| Report {
+            summary: summarize(&[], true),
+            aborted: true,
+            checks: Vec::new(),
+        });
+        let header = LogHeader {
+            app_version: crate::web::VERSION.to_string(),
+            started_unix_ms: run.started_unix_ms,
+            connection: run.connection,
+            device_id: run.test.device_id().filter(|id| !id.is_empty()).map(str::to_owned).or(info.id),
+            firmware: info.firmware,
+            extras: run.extras,
+        };
+        let log = run.log.render(&header, &report);
+        tracing::info!(aborted = report.aborted, summary = %report.summary, "function test finished");
+        let test = NewFunctionTest {
+            started_at_ms: header.started_unix_ms,
+            device_id: header.device_id,
+            firmware: header.firmware,
+            app_version: header.app_version,
+            report,
+            log,
+        };
+        let _ = self.writer.send(DbWrite::AddFunctionTest { test: Box::new(test) });
+        // By design the protocol ends here. After an abort, the final minimum (queued just
+        // before from the test's last output, or set directly below) goes out only after the
+        // log was rendered, so its traffic is not part of it; the stored verdict says
+        // "abgebrochen" and nothing claims it arrived.
+        match run.test.into_session() {
+            Some(session) => self.trailing = Some(Trailing { session, t0: run.t0, since: Instant::now() }),
+            None => self.device.set_power(DeviceLimits::default().min),
+        }
+    }
+
     fn publish(&self) {
-        let ride = self.ride.as_ref().map(|r| RideLive {
-            ride_id: r.ride_id,
-            person_id: r.person_id,
-            program_name: r.program_name.clone(),
-            segments: r.segments.clone(),
-            session: r.session.view(),
-            elevation_m: r.elevation.height_m(),
-            elevation_gain_m: r.elevation.gain_m(),
-            elevation_preview: r.preview.clone(),
+        let ride = self.ride.as_ref().map(|r| {
+            let session = r.session.view();
+            let (elevation_m, elevation_gain_m) = match &session.route {
+                Some(route) => (route.height_m, route.gain_m),
+                None => (r.elevation.height_m(), r.elevation.gain_m()),
+            };
+            RideLive {
+                ride_id: r.ride_id,
+                person_id: r.person_id,
+                program_id: r.program_id,
+                program_name: r.program_name.clone(),
+                segments: r.segments.clone(),
+                session,
+                elevation_m,
+                elevation_gain_m,
+                elevation_preview: r.preview.clone(),
+                flat_watts: r.params.flat_watts,
+            }
         });
         let (strap, choice) = self.current_strap();
         // At the end of its recovery measurement the cockpit's pulse field holds the drop.
@@ -1153,7 +1469,7 @@ impl Task {
             recovery: self.recovery.view(),
             ride,
             storage_error: self.storage_error.clone(),
-            chart_view: self.chart_view,
+            view_step: self.view_step,
             stop_hold: self.stop_hold,
             keypad: self.keypad,
             data_epoch: self.data_epoch,
@@ -1162,6 +1478,8 @@ impl Task {
             strap_note: (choice == Choice::Ambiguous).then_some("ambiguous"),
             strap_recovery: self.strap_recovery.view(),
             recovery_available: self.recovery_available(),
+            functest: self.functest.as_ref().map(|r| r.test.view(r.t0.elapsed())),
+            functest_done: self.functest_done,
         });
     }
 }
@@ -1228,6 +1546,7 @@ mod tests {
                     end_watts: 100,
                 }],
             }],
+            route: None,
         })
         .unwrap()
     }
@@ -1291,6 +1610,8 @@ mod tests {
         /// Time field while the cockpit measures recovery (`mm;ss`).
         recovery: Option<&'static str>,
         pulse: u16,
+        /// `CM` requests received.
+        cm: u32,
     }
 
     impl Fake {
@@ -1299,7 +1620,10 @@ mod tests {
                 return None;
             }
             match line.trim() {
-                "CM" => Some("ACK\r\n".into()),
+                "CM" => {
+                    self.cm += 1;
+                    Some("ACK\r\n".into())
+                }
                 "ID" => Some("FAKE\r\n".into()),
                 "ST" => {
                     if !self.pw.is_empty() {
@@ -1325,7 +1649,7 @@ mod tests {
     }
 
     async fn fake_device(silent: bool) -> (DeviceUrl, Arc<Mutex<Fake>>) {
-        let fake = Arc::new(Mutex::new(Fake { silent, ignore_pw: false, target: 25, pw: Vec::new(), st_after_pw: 0, recovery: None, pulse: 0 }));
+        let fake = Arc::new(Mutex::new(Fake { silent, ignore_pw: false, target: 25, pw: Vec::new(), st_after_pw: 0, recovery: None, pulse: 0, cm: 0 }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = fake.clone();
@@ -1413,6 +1737,8 @@ mod tests {
                 at_unix_ms: None,
                 // The last second has only the strap's pulse, the third both.
                 strap_pulse: [None, None, Some(128), Some(140)][i],
+                route_m: None,
+                gear: None,
             })
             .collect();
         let mut stats = Stats::default();
@@ -1529,11 +1855,13 @@ mod tests {
     async fn deletes_go_through_the_manager() {
         let (rides, db, person) = setup(DeviceUrl::Sim);
         let other = db.add_person("Bob").unwrap();
-        let old = db.start_ride(other, None, 10).unwrap().0;
+        let old = db.start_ride(other, None, 10, None).unwrap().0;
         db.add_sample(old, &crate::session::Sample {
             ride_secs: 1,
             status: Status { pulse: 0, rpm: 1, speed_x10: 1, distance: 0, target_watts: 50, energy: 0, elapsed_secs: 1, actual_watts: 50, recovery: false },
             target_watts: 50,
+            route_m: None,
+            gear: None,
             at_unix_ms: None,
             strap_pulse: None,
         })
@@ -1851,28 +2179,41 @@ mod tests {
         assert!(!view.stop_hold);
         wait_finished(&db, person).await;
         rides.key(release(Key::Left));
-        assert_eq!(keys_handled(&rides, &mut rx).await.chart_view, ChartView::Normal);
+        assert_eq!(keys_handled(&rides, &mut rx).await.view_step, 0);
     }
 
     #[tokio::test]
-    async fn toggle_view_is_shared_and_kept_across_rides() {
+    async fn left_short_counts_view_steps_across_rides() {
         let (rides, _db, person) = setup(DeviceUrl::Sim);
         let mut rx = rides.watch();
-        let id = timeout(WAIT, rides.start(person, None)).await.unwrap().unwrap();
+        timeout(WAIT, rides.start(person, None)).await.unwrap().unwrap();
         wait_active(&mut rx).await;
-        rides.command(UiCommand::ToggleView { ride_id: Some(id + 1) });
-        rides.command(UiCommand::ToggleView { ride_id: None });
+        rides.key(press(Key::Left));
+        rides.key(release(Key::Left));
         let mut other = rides.watch();
-        wait_view(&mut rx, WAIT, |v| v.chart_view == ChartView::Big).await;
-        wait_view(&mut other, WAIT, |v| v.chart_view == ChartView::Big).await;
+        wait_view(&mut rx, WAIT, |v| v.view_step == 1).await;
+        wait_view(&mut other, WAIT, |v| v.view_step == 1).await;
         rides.command(UiCommand::Stop { ride_id: None });
         wait_view(&mut rx, WAIT, |v| v.ride.is_none()).await;
         timeout(WAIT, rides.start(person, None)).await.unwrap().unwrap();
         let view = wait_view(&mut rx, WAIT, |v| v.ride.is_some()).await;
-        assert_eq!(view.chart_view, ChartView::Big);
+        assert_eq!(view.view_step, 1);
+        wait_active(&mut rx).await;
+        rides.command(UiCommand::Pause { ride_id: None });
+        wait_view(&mut rx, WAIT, phase_is(Phase::Paused)).await;
         rides.key(press(Key::Left));
         rides.key(release(Key::Left));
-        wait_view(&mut rx, WAIT, |v| v.chart_view == ChartView::Normal).await;
+        wait_view(&mut rx, WAIT, |v| v.view_step == 2).await;
+    }
+
+    #[tokio::test]
+    async fn ride_live_carries_flat_watts() {
+        let (rides, db, person) = setup(DeviceUrl::Sim);
+        set_profile(&db, person, 80.0, 95);
+        let mut rx = rides.watch();
+        timeout(WAIT, rides.start(person, None)).await.unwrap().unwrap();
+        let view = wait_view(&mut rx, WAIT, |v| v.ride.is_some()).await;
+        assert_eq!(view.ride.unwrap().flat_watts, 95);
     }
 
     #[tokio::test]
@@ -1890,9 +2231,8 @@ mod tests {
         rides.key(release(Key::Up));
         rides.key(press(Key::Left));
         rides.key(release(Key::Left));
-        rides.command(UiCommand::ToggleView { ride_id: None });
         let view = keys_handled(&rides, &mut rx).await;
-        assert_eq!(view.chart_view, ChartView::Normal);
+        assert_eq!(view.view_step, 0);
         // A few more polls: no PW went out.
         for _ in 0..3 {
             rx.changed().await.unwrap();
@@ -1967,12 +2307,127 @@ mod tests {
         assert_eq!(view.ride.unwrap().session.target_watts, base);
     }
 
+    /// A route program of 2 km climbing 2 %, long enough not to end during a test.
+    fn route_program(db: &Db) -> (i64, crate::route::Route) {
+        let pts: Vec<[f64; 3]> = (0..=200).map(|i| [f64::from(i) * 10.0, 0.0, 100.0 + f64::from(i) * 0.2]).collect();
+        let track = crate::route::from_local(&pts).unwrap().0;
+        let info = crate::program::RouteInfo { difficulty_pct: 50, curve_max_deg: 0, stats: track.stats(), dropped_points: 0 };
+        let id = db.save_route_program(None, "Berg", &info, Some(&track)).unwrap();
+        (id, track)
+    }
+
+    fn route_of(v: &LiveView) -> Option<&crate::session::RouteView> {
+        v.ride.as_ref().and_then(|r| r.session.route.as_ref())
+    }
+
+    #[tokio::test]
+    async fn starts_a_route_ride_with_route_view() {
+        let (rides, db, person) = setup(DeviceUrl::Sim);
+        let (program, track) = route_program(&db);
+        let mut rx = rides.watch();
+        timeout(WAIT, rides.start(person, Some(program))).await.unwrap().unwrap();
+        let ride = wait_active(&mut rx).await;
+        assert_eq!(ride.program_id, Some(program));
+        assert_eq!(ride.program_name.as_deref(), Some("Berg"));
+        assert!(ride.segments.is_none());
+        assert!(ride.elevation_preview.is_none());
+        let route = ride.session.route.as_ref().expect("route view");
+        assert_eq!(route.length_m, track.length_m());
+        assert_eq!(route.difficulty_pct, 50);
+        // Heights come from the route, not from the power model.
+        assert_eq!(ride.elevation_m, route.height_m);
+        assert_eq!(ride.elevation_gain_m, route.gain_m);
+        // Watt programs and free rides carry their program id too, and no route.
+        rides.command(UiCommand::Stop { ride_id: None });
+        wait_view(&mut rx, WAIT, |v| v.ride.is_none()).await;
+        timeout(WAIT, rides.start(person, None)).await.unwrap().unwrap();
+        let free = wait_view(&mut rx, WAIT, |v| v.ride.is_some()).await.ride.unwrap();
+        assert_eq!(free.program_id, None);
+        assert!(free.session.route.is_none());
+    }
+
+    #[tokio::test]
+    async fn up_down_keys_shift_on_routes_and_adjust_watts_otherwise() {
+        let (rides, db, person) = setup(DeviceUrl::Sim);
+        let (program, _) = route_program(&db);
+        let mut rx = rides.watch();
+        timeout(WAIT, rides.start(person, Some(program))).await.unwrap().unwrap();
+        let start = wait_active(&mut rx).await.session.route.unwrap().gear;
+        rides.key(press(Key::Up));
+        rides.key(release(Key::Up));
+        wait_view(&mut rx, WAIT, |v| route_of(v).is_some_and(|r| r.gear == start + 1)).await;
+        rides.key(press(Key::Down));
+        rides.key(release(Key::Down));
+        rides.key(press(Key::Down));
+        rides.key(release(Key::Down));
+        wait_view(&mut rx, WAIT, |v| route_of(v).is_some_and(|r| r.gear == start - 1)).await;
+        rides.command(UiCommand::Stop { ride_id: None });
+        wait_view(&mut rx, WAIT, |v| v.ride.is_none()).await;
+
+        timeout(WAIT, rides.start(person, None)).await.unwrap().unwrap();
+        let base = wait_active(&mut rx).await.session.target_watts;
+        rides.key(press(Key::Up));
+        rides.key(release(Key::Up));
+        wait_view(&mut rx, WAIT, |v| v.ride.as_ref().is_some_and(|r| r.session.target_watts == base + 10)).await;
+    }
+
+    #[tokio::test]
+    async fn shift_and_difficulty_commands_reach_the_session() {
+        let (rides, db, person) = setup(DeviceUrl::Sim);
+        let (program, _) = route_program(&db);
+        let mut rx = rides.watch();
+        let id = timeout(WAIT, rides.start(person, Some(program))).await.unwrap().unwrap();
+        let start = wait_active(&mut rx).await.session.route.unwrap().gear;
+        rides.command(UiCommand::Shift { delta: 5, ride_id: Some(id + 1) });
+        rides.command(UiCommand::Difficulty { pct: 10, ride_id: Some(id + 1) });
+        rides.command(UiCommand::Shift { delta: 2, ride_id: Some(id) });
+        rides.command(UiCommand::Difficulty { pct: 80, ride_id: None });
+        // Commands are handled in order: only the matching ones took effect.
+        let view = wait_view(&mut rx, WAIT, |v| route_of(v).is_some_and(|r| r.difficulty_pct == 80)).await;
+        let route = route_of(&view).unwrap();
+        assert_eq!(route.gear, start + 2);
+        // The program keeps its difficulty.
+        assert_eq!(db.get_program(program).unwrap().unwrap().route.unwrap().difficulty_pct, 50);
+    }
+
+    #[tokio::test]
+    async fn route_ride_survives_deleting_its_program() {
+        let (rides, db, person) = setup(DeviceUrl::Sim);
+        let (program, track) = route_program(&db);
+        let mut rx = rides.watch();
+        let id = timeout(WAIT, rides.start(person, Some(program))).await.unwrap().unwrap();
+        wait_active(&mut rx).await;
+        db.delete_program(program).unwrap();
+        let view = wait_view(&mut rx, Duration::from_secs(10), |v| {
+            v.ride.as_ref().is_some_and(|r| r.session.ride_secs >= 3)
+        })
+        .await;
+        let live = view.ride.unwrap();
+        let pos = live.session.route.as_ref().unwrap().pos_m;
+        assert!(pos > 0.0, "the virtual bike moves: {pos}");
+        rides.command(UiCommand::Stop { ride_id: Some(id) });
+        wait_view(&mut rx, WAIT, |v| v.ride.is_none()).await;
+        let summary = wait_finished(&db, person).await;
+        assert_eq!(summary.program_name.as_deref(), Some("Berg"));
+        let detail = db.get_ride(id).unwrap().unwrap();
+        let route = detail.route.expect("route in the detail");
+        assert_eq!(route.ele, track.profile(db::ROUTE_PROFILE_STEP_M));
+        assert_eq!(route.length_m, track.length_m());
+        assert!(route.reached_m >= pos, "{} vs {pos}", route.reached_m);
+        assert!(detail.samples.iter().all(|s| s.route_m.is_some() && s.gear.is_some()), "{:?}", detail.samples);
+        // Distance is the virtual one, the gain the route's up to the reached position.
+        assert!((summary.distance_m - route.reached_m).abs() < 10.0, "{} vs {}", summary.distance_m, route.reached_m);
+        assert!(summary.elevation_gain_m > 0.0 && summary.elevation_gain_m < 0.03 * route.reached_m, "{summary:?}");
+    }
+
     #[test]
     fn ui_command_json() {
-        let cmd: UiCommand = serde_json::from_str(r#"{"type":"toggle_view"}"#).unwrap();
-        assert_eq!(cmd, UiCommand::ToggleView { ride_id: None });
         let cmd: UiCommand = serde_json::from_str(r#"{"type":"adjust","delta":-5}"#).unwrap();
         assert_eq!(cmd, UiCommand::Adjust { delta: -5, ride_id: None });
+        let cmd: UiCommand = serde_json::from_str(r#"{"type":"shift","delta":-1,"ride_id":3}"#).unwrap();
+        assert_eq!(cmd, UiCommand::Shift { delta: -1, ride_id: Some(3) });
+        let cmd: UiCommand = serde_json::from_str(r#"{"type":"difficulty","pct":70}"#).unwrap();
+        assert_eq!(cmd, UiCommand::Difficulty { pct: 70, ride_id: None });
         let cmd: UiCommand = serde_json::from_str(r#"{"type":"stop"}"#).unwrap();
         assert_eq!(cmd, UiCommand::Stop { ride_id: None });
         let cmd: UiCommand = serde_json::from_str(r#"{"type":"pause","ride_id":7}"#).unwrap();
@@ -2324,6 +2779,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn button_during_functest_is_ignored() {
+        let rig = strap_rig().await;
+        let mut rx = rig.rides.watch();
+        let ride_id = ride_running(&rig, &mut rx).await;
+        rig.rides.command(UiCommand::Stop { ride_id: None });
+        wait_finished(&rig.db, rig.person).await;
+        wait_view(&mut rx, WAIT, |v| v.ride.is_none() && v.recovery_available).await;
+        timeout(WAIT, rig.rides.start_functest_with(false, "test".into(), Timing::fast())).await.unwrap().unwrap();
+        let view = wait_view(&mut rx, WAIT, |v| v.functest.is_some()).await;
+        assert!(!view.recovery_available);
+        rig.rides.command(UiCommand::RecoveryStart { ride_id: None });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rx.borrow().strap_recovery.is_none());
+        rig.rides.abort_functest();
+        wait_until(WAIT, || !rig.db.list_function_tests().unwrap().is_empty()).await;
+        assert!(recoveries(&rig.db, ride_id).is_empty());
+    }
+
+    #[tokio::test]
     async fn measurement_stays_with_its_ride_when_the_next_starts() {
         let rig = strap_rig().await;
         let other = rig.db.add_strap("00:00:00:00:00:02", "Zweiter").unwrap();
@@ -2384,5 +2858,200 @@ mod tests {
     fn assign_strap(db: &Db, person: i64, strap: i64) {
         let update = db::PersonUpdate { strap_id: Some(Some(strap)), ..Default::default() };
         assert!(db.update_person(person, &update).unwrap());
+    }
+
+    /// A whole function test with `Timing::fast` takes some seconds.
+    const TEST_WAIT: Duration = Duration::from_secs(60);
+
+    async fn start_test(rides: &RideManager) {
+        timeout(WAIT, rides.start_functest_with(false, "test".into(), Timing::fast()))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn stored_test(db: &Db) -> db::FunctionTestSummary {
+        wait_until(TEST_WAIT, || !db.list_function_tests().unwrap().is_empty()).await;
+        db.list_function_tests().unwrap().remove(0)
+    }
+
+    #[tokio::test]
+    async fn functest_runs_and_stores_report() {
+        let (url, _fake) = fake_device(false).await;
+        let (rides, db, _person) = setup(url);
+        let mut rx = rides.watch();
+        wait_view(&mut rx, WAIT, |v| v.connected).await;
+        start_test(&rides).await;
+        wait_view(&mut rx, WAIT, |v| v.functest.is_some()).await;
+        let stored = stored_test(&db).await;
+        assert!(!stored.aborted, "{stored:?}");
+        let (_, log) = db.function_test_log(stored.id).unwrap().unwrap();
+        assert!(log.contains("-> PW 150"), "{log}");
+        assert!(log.contains("<- ACK"), "{log}");
+        assert!(log.contains("## "), "{log}");
+        let view = wait_view(&mut rx, WAIT, |v| v.functest_done.is_some()).await;
+        assert!(view.functest.is_none());
+        assert_eq!(view.functest_done, Some(stored.id));
+    }
+
+    #[tokio::test]
+    async fn functest_log_ends_with_the_status_showing_the_minimum() {
+        let (url, _fake) = fake_device(false).await;
+        let (rides, db, _person) = setup(url);
+        let mut rx = rides.watch();
+        wait_view(&mut rx, WAIT, |v| v.connected).await;
+        start_test(&rides).await;
+        let stored = stored_test(&db).await;
+        let (_, log) = db.function_test_log(stored.id).unwrap().unwrap();
+        // The status that ended the test (its target field is 025) is in the protocol: the
+        // last traffic is its reply, not a request whose reply went missing.
+        let last = log.lines().rfind(|l| l.contains(" <- ") || l.contains(" -> ")).expect("no traffic");
+        assert!(last.contains(" <- "), "{log}");
+        assert_eq!(last.split('\t').nth(4), Some("025"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn ride_start_refused_during_functest() {
+        let (url, _fake) = fake_device(false).await;
+        let (rides, db, person) = setup(url);
+        start_test(&rides).await;
+        assert_eq!(timeout(WAIT, rides.start(person, None)).await.unwrap(), Err(StartError::TestRunning));
+        assert!(db.list_rides(person).unwrap().is_empty());
+        rides.abort_functest();
+        stored_test(&db).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_cut_off_by_aborted_functest_is_not_stored_for_the_last_ride() {
+        let (url, fake) = fake_device(false).await;
+        let (rides, db, person) = setup(url);
+        let mut rx = rides.watch();
+        let ride_id = timeout(WAIT, rides.start(person, None)).await.unwrap().unwrap();
+        wait_view(&mut rx, WAIT, |v| v.ride.as_ref().is_some_and(|r| r.session.ride_secs >= 2)).await;
+        rides.command(UiCommand::Stop { ride_id: None });
+        wait_finished(&db, person).await;
+        start_test(&rides).await;
+        // The cockpit's measurement is running when the test is aborted.
+        {
+            let mut f = fake.lock().unwrap();
+            f.recovery = Some("00;30");
+            f.pulse = 106;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        rides.abort_functest();
+        stored_test(&db).await;
+        wait_view(&mut rx, WAIT, |v| v.functest.is_none()).await;
+        {
+            let mut f = fake.lock().unwrap();
+            f.recovery = Some("00;00");
+            f.pulse = 6;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(db.get_ride(ride_id).unwrap().unwrap().recoveries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn functest_refused_during_ride() {
+        let (url, _fake) = fake_device(false).await;
+        let (rides, _db, person) = setup(url);
+        timeout(WAIT, rides.start(person, None)).await.unwrap().unwrap();
+        let refused = timeout(WAIT, rides.start_functest_with(false, "test".into(), Timing::fast())).await.unwrap();
+        assert_eq!(refused, Err(FunctestError::RideRunning));
+        assert!(rides.watch().borrow().functest.is_none());
+    }
+
+    #[tokio::test]
+    async fn functest_refused_while_one_runs() {
+        let (url, _fake) = fake_device(false).await;
+        let (rides, db, _person) = setup(url);
+        start_test(&rides).await;
+        let again = timeout(WAIT, rides.start_functest_with(false, "test".into(), Timing::fast())).await.unwrap();
+        assert_eq!(again, Err(FunctestError::AlreadyRunning));
+        rides.abort_functest();
+        stored_test(&db).await;
+    }
+
+    #[tokio::test]
+    async fn no_minimum_on_connect_during_functest() {
+        let (url, fake) = fake_device(false).await;
+        let (rides, db, _person) = setup(url);
+        let mut rx = rides.watch();
+        wait_view(&mut rx, WAIT, |v| v.connected).await;
+        // The device drops the link, the test starts, then the device comes back.
+        fake.lock().unwrap().silent = true;
+        wait_view(&mut rx, Duration::from_secs(15), |v| !v.connected).await;
+        // Reconnecting takes longer than the fast connect wait.
+        let timing = Timing { connect_wait: Duration::from_secs(20), ..Timing::fast() };
+        timeout(WAIT, rides.start_functest_with(false, "test".into(), timing)).await.unwrap().unwrap();
+        fake.lock().unwrap().pw.clear();
+        fake.lock().unwrap().silent = false;
+        let stored = stored_test(&db).await;
+        let (_, log) = db.function_test_log(stored.id).unwrap().unwrap();
+        // Every minimum the device got during the test was the test's own decision.
+        let sent = fake.lock().unwrap().pw.iter().filter(|&&w| w == 25).count();
+        let marked = log.lines().filter(|l| l.contains("## ") && l.ends_with("setze 25 W")).count();
+        assert!(log.contains("== "), "no reconnect in the log: {log}");
+        assert_eq!(sent, marked, "{:?}\n{log}", fake.lock().unwrap().pw);
+    }
+
+    #[tokio::test]
+    async fn abort_during_limits_sets_minimum() {
+        let (url, fake) = fake_device(false).await;
+        let (rides, db, _person) = setup(url);
+        let mut rx = rides.watch();
+        wait_view(&mut rx, WAIT, |v| v.connected).await;
+        start_test(&rides).await;
+        wait_until(TEST_WAIT, || fake.lock().unwrap().pw.contains(&650)).await;
+        rides.abort_functest();
+        let stored = stored_test(&db).await;
+        assert!(stored.aborted, "{stored:?}");
+        wait_until(WAIT, || fake.lock().unwrap().pw.last() == Some(&25)).await;
+        // Nothing raises the load again afterwards.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(fake.lock().unwrap().pw.last(), Some(&25));
+        assert_eq!(fake.lock().unwrap().target, 25);
+        assert!(rides.watch().borrow().functest.is_none());
+    }
+
+    #[tokio::test]
+    async fn functest_handshake_sends_cm_again() {
+        let (url, fake) = fake_device(false).await;
+        let (rides, db, _person) = setup(url);
+        let mut rx = rides.watch();
+        wait_view(&mut rx, WAIT, |v| v.connected).await;
+        let before = fake.lock().unwrap().cm;
+        assert!(before >= 1);
+        start_test(&rides).await;
+        wait_until(TEST_WAIT, || fake.lock().unwrap().cm > before).await;
+        assert!(fake.lock().unwrap().cm >= 2);
+        rides.abort_functest();
+        stored_test(&db).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_functest_aborts_and_stores() {
+        let (url, fake) = fake_device(false).await;
+        let (rides, db, _person) = setup(url);
+        let mut rx = rides.watch();
+        wait_view(&mut rx, WAIT, |v| v.connected).await;
+        start_test(&rides).await;
+        wait_until(TEST_WAIT, || fake.lock().unwrap().pw.contains(&150)).await;
+        timeout(WAIT, rides.shutdown()).await.expect("shutdown hangs");
+        // Stored before `shutdown` returns.
+        let tests = db.list_function_tests().unwrap();
+        assert_eq!(tests.len(), 1);
+        assert!(tests[0].aborted);
+        assert_eq!(fake.lock().unwrap().pw.last(), Some(&25));
+    }
+
+    #[tokio::test]
+    async fn restore_refused_during_functest() {
+        let (url, _fake) = fake_device(false).await;
+        let (rides, db, _person) = setup(url);
+        start_test(&rides).await;
+        let result = timeout(WAIT, rides.restore(PathBuf::from("nirgends.db"))).await.unwrap();
+        assert!(matches!(result, Err(RestoreError::TestRunning)), "{result:?}");
+        rides.abort_functest();
+        stored_test(&db).await;
     }
 }

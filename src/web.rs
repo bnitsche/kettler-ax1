@@ -19,16 +19,20 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::task::spawn_blocking;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 
 use crate::adapter::adapter_info;
 use crate::monitor::Monitor;
 use crate::elevation::{self, ElevationParams, ElevationPreview};
 use crate::db::{
-    BackupInfo, Db, Person, PersonError, PersonUpdate, RestoreError, RideDetail, RideSummary, StrapError, inspect_backup,
+    BackupInfo, Db, FunctionTestDetail, FunctionTestSummary, Person, PersonError, PersonUpdate, RestoreError, RideDetail, RideSummary, StrapError, inspect_backup,
 };
-use crate::program::{FlatSegment, Program};
+use crate::program::{FlatSegment, Program, RouteInfo};
 use crate::protocol::DeviceLimits;
-use crate::ride::{DeleteError, LiveView, RideManager, StartError, UiCommand};
+use crate::route;
+use crate::functest_report::log_file_name;
+use crate::ride::{DeleteError, FunctestError, LiveView, RideManager, StartError, UiCommand};
 use crate::strap::{Found, Link, ScanError, StrapState};
 
 #[derive(Clone)]
@@ -81,6 +85,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/straps/scan", post(scan_straps))
         .route("/api/straps/{id}", delete(delete_strap).put(rename_strap))
         .route("/api/programs", get(list_programs).post(save_program))
+        .route("/api/programs/route", post(save_route_program).layer(DefaultBodyLimit::max(MAX_GPX_BODY_BYTES)))
+        .route("/api/programs/shapes", get(route_shapes))
+        .route("/api/programs/{id}/track", get(get_route_track))
         .route("/api/programs/{id}", get(get_program).delete(delete_program))
         .route("/api/rides", get(list_rides).post(start_ride))
         .route("/api/rides/{id}", get(get_ride).delete(delete_ride))
@@ -90,10 +97,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/service/backup", get(download_backup))
         .route("/api/service/restore/check", post(check_restore).layer(DefaultBodyLimit::max(MAX_BACKUP_BYTES)))
         .route("/api/service/restore", post(restore).layer(DefaultBodyLimit::max(MAX_BACKUP_BYTES)))
+        .route("/api/service/functest", post(start_functest))
+        .route("/api/service/functest/abort", post(abort_functest))
+        .route("/api/service/functests", get(list_functests))
+        .route("/api/service/functests/{id}", get(get_functest).delete(delete_functest))
+        .route("/api/service/functests/{id}/log", get(functest_log))
         .route("/ws", get(ws))
         .route("/ws/service", get(ws_service))
         .fallback(static_file)
         .layer(middleware::from_fn_with_state(state.clone(), check_origin))
+        // Only when the browser offers it (Accept-Encoding); answers below 1 KB and images stay as
+        // they are (gzip would make the smallest ones bigger).
+        .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(SizeAbove::new(1024))))
         .with_state(state)
 }
 
@@ -122,7 +137,7 @@ impl ApiError {
 impl From<StartError> for ApiError {
     fn from(e: StartError) -> Self {
         let status = match e {
-            StartError::AlreadyRunning => StatusCode::CONFLICT,
+            StartError::AlreadyRunning | StartError::TestRunning => StatusCode::CONFLICT,
             StartError::UnknownPerson | StartError::UnknownProgram => StatusCode::NOT_FOUND,
             StartError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -139,6 +154,10 @@ impl IntoResponse for ApiError {
 const BAD_REQUEST: &str = "Ungültige Anfrage";
 
 fn rejection(status: StatusCode) -> ApiError {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        // Only the GPX upload accepts bodies this large.
+        return ApiError(status, "Die Datei ist größer als 10 MB".into());
+    }
     ApiError(status, BAD_REQUEST.into())
 }
 
@@ -337,16 +356,27 @@ impl From<DeleteError> for ApiError {
     }
 }
 
+impl From<FunctestError> for ApiError {
+    fn from(e: FunctestError) -> Self {
+        match e {
+            FunctestError::RideRunning | FunctestError::AlreadyRunning => Self(StatusCode::CONFLICT, e.to_string()),
+            FunctestError::Storage(_) => Self::internal(e),
+        }
+    }
+}
+
 impl From<RestoreError> for ApiError {
     fn from(e: RestoreError) -> Self {
         match e {
             RestoreError::Invalid | RestoreError::TooNew => Self(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-            RestoreError::RideRunning => Self(StatusCode::CONFLICT, e.to_string()),
+            RestoreError::RideRunning | RestoreError::TestRunning => Self(StatusCode::CONFLICT, e.to_string()),
             RestoreError::Storage(_) => Self::internal(e),
         }
     }
 }
 
+/// A GPX file as JSON string; the parser caps the points it accepts.
+const MAX_GPX_BODY_BYTES: usize = 12 * 1024 * 1024;
 /// Largest backup accepted for a restore.
 const MAX_BACKUP_BYTES: usize = 256 * 1024 * 1024;
 
@@ -480,13 +510,12 @@ async fn delete_strap(State(s): State<AppState>, ApiPath(id): ApiPath<i64>) -> A
 /// Device, adapter, keys, server and database for the service page.
 async fn service_status(State(s): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let service = s.service.clone();
-    let (stats, size_bytes, adapter) = blocking(&s.db, move |db| {
+    let (stats, data_bytes, wal_bytes, adapter) = blocking(&s.db, move |db| {
         let size = |path: &FsPath| std::fs::metadata(path).map_or(0, |m| m.len());
         let mut wal = service.db_path.clone().into_os_string();
         wal.push("-wal");
-        let size_bytes = size(&service.db_path) + size(FsPath::new(&wal));
         let adapter = service.serial_port.as_deref().and_then(adapter_info);
-        Ok((db.stats()?, size_bytes, adapter))
+        Ok((db.stats()?, size(&service.db_path), size(FsPath::new(&wal)), adapter))
     })
     .await?;
     let service = &s.service;
@@ -500,7 +529,9 @@ async fn service_status(State(s): State<AppState>) -> ApiResult<Json<serde_json:
         "server": { "version": VERSION, "commit": commit(), "started_at_ms": service.started_at_ms },
         "db": {
             "path": service.db_path.display().to_string(),
-            "size_bytes": size_bytes,
+            // The database file and its write-ahead log, which stays at its high-water mark.
+            "data_bytes": data_bytes,
+            "wal_bytes": wal_bytes,
             "schema_version": stats.schema_version,
             "persons": stats.persons,
             "programs": stats.programs,
@@ -617,6 +648,55 @@ async fn delete_ride(State(s): State<AppState>, ApiPath(id): ApiPath<i64>) -> Ap
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct FunctestStart {
+    extras: bool,
+}
+
+async fn start_functest(State(s): State<AppState>, ApiJson(req): ApiJson<FunctestStart>) -> ApiResult<StatusCode> {
+    s.rides.start_functest(req.extras, s.service.device_url.clone()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Also fine if no test is running.
+async fn abort_functest(State(s): State<AppState>) -> StatusCode {
+    s.rides.abort_functest();
+    StatusCode::NO_CONTENT
+}
+
+fn unknown_functest() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "Unbekannter Funktionstest".into())
+}
+
+async fn list_functests(State(s): State<AppState>) -> ApiResult<Json<Vec<FunctionTestSummary>>> {
+    Ok(Json(blocking(&s.db, |db| db.list_function_tests()).await?))
+}
+
+async fn get_functest(State(s): State<AppState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<FunctionTestDetail>> {
+    blocking(&s.db, move |db| db.get_function_test(id)).await?.map(Json).ok_or_else(unknown_functest)
+}
+
+async fn functest_log(State(s): State<AppState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Response> {
+    let (summary, log) = blocking(&s.db, move |db| db.function_test_log(id)).await?.ok_or_else(unknown_functest)?;
+    let name = log_file_name(summary.device_id.as_deref(), summary.started_at_ms);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+        ],
+        log,
+    )
+        .into_response())
+}
+
+async fn delete_functest(State(s): State<AppState>, ApiPath(id): ApiPath<i64>) -> ApiResult<StatusCode> {
+    if blocking(&s.db, move |db| db.delete_function_test(id)).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(unknown_functest())
+    }
+}
+
 async fn list_programs(State(s): State<AppState>) -> ApiResult<Json<Vec<Program>>> {
     Ok(Json(blocking(&s.db, |db| db.list_programs()).await?))
 }
@@ -650,27 +730,117 @@ async fn get_program(
     .await?;
     let program = program.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Unbekanntes Programm".into()))?;
     let segments = program.expand();
-    let elevation_preview = person.map(|p| {
+    // A route has no target watts, so there is no height to preview.
+    let elevation_preview = person.filter(|_| !program.is_route()).map(|p| {
         elevation::preview(&ElevationParams { weight_kg: p.weight_kg, flat_watts: p.flat_watts }, &segments)
     });
     Ok(Json(ProgramDetail { total_secs: program.total_secs(), segments, program, elevation_preview }))
 }
 
 async fn save_program(State(s): State<AppState>, ApiJson(program): ApiJson<Program>) -> ApiResult<Json<serde_json::Value>> {
+    if program.is_route() {
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "Strecken über /api/programs/route speichern".into()));
+    }
     program
         .validate(&s.limits)
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
     let id = blocking(&s.db, move |db| {
-        if let Some(id) = program.id
-            && db.get_program(id)?.is_none()
-        {
-            return Ok(None);
+        if let Some(id) = program.id {
+            match db.get_program(id)? {
+                None => return Ok(None),
+                Some(p) if p.is_route() => return Ok(Some(Err(()))),
+                Some(_) => {}
+            }
         }
-        db.save_program(&program).map(Some)
+        db.save_program(&program).map(|id| Some(Ok(id)))
     })
     .await?
-    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Unbekanntes Programm".into()))?;
+    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Unbekanntes Programm".into()))?
+    .map_err(|()| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "Strecken über /api/programs/route speichern".into()))?;
     Ok(Json(json!({ "id": id })))
+}
+
+#[derive(Deserialize)]
+struct SaveRoute {
+    #[serde(default)]
+    id: Option<i64>,
+    name: String,
+    difficulty_pct: u8,
+    curve_max_deg: u16,
+    /// The GPX file's text; required for a new route, optional to keep the stored track.
+    #[serde(default)]
+    gpx: Option<String>,
+}
+
+/// Creates a route program from a GPX file, or changes the settings (and optionally the track)
+/// of an existing one.
+async fn save_route_program(State(s): State<AppState>, ApiJson(r): ApiJson<SaveRoute>) -> ApiResult<Json<serde_json::Value>> {
+    let unprocessable = |m: String| ApiError(StatusCode::UNPROCESSABLE_ENTITY, m);
+    if r.id.is_none() && r.gpx.is_none() {
+        return Err(unprocessable("Bitte eine GPX-Datei wählen".into()));
+    }
+    let (db, limits) = (s.db.clone(), s.limits);
+    // Parsing and smoothing a large file is CPU work.
+    let result = spawn_blocking(move || -> Result<Result<(i64, RouteInfo), ApiError>> {
+        let built = match &r.gpx {
+            Some(gpx) => match route::parse_gpx(gpx).and_then(|pts| route::build(&pts)) {
+                Ok(b) => Some(b),
+                Err(e) => return Ok(Err(unprocessable(e.to_string()))),
+            },
+            None => None,
+        };
+        // An id must name an existing route program, with or without a new file.
+        let stored = match r.id {
+            Some(id) => match db_route_info(&db, id)? {
+                Some(old) => Some(old),
+                None => return Ok(Err(ApiError(StatusCode::NOT_FOUND, "Unbekanntes Programm".into()))),
+            },
+            None => None,
+        };
+        let (info, track) = match (&built, stored) {
+            (Some((track, dropped)), _) => (route_info(&r, track, *dropped), Some(track)),
+            // Settings only: statistics and the dropped count stay as stored.
+            (None, Some(old)) => (RouteInfo { difficulty_pct: r.difficulty_pct, curve_max_deg: r.curve_max_deg, ..old }, None),
+            (None, None) => unreachable!("a new route has a file"),
+        };
+        let program = Program { id: r.id, name: r.name.clone(), blocks: vec![], route: Some(info) };
+        if let Err(e) = program.validate(&limits) {
+            return Ok(Err(unprocessable(e.to_string())));
+        }
+        let id = db.save_route_program(r.id, &r.name, &info, track)?;
+        Ok(Ok((id, info)))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)??;
+    Ok(Json(json!({ "id": result.0, "route": result.1 })))
+}
+
+fn route_info(r: &SaveRoute, track: &route::Route, dropped_points: u32) -> RouteInfo {
+    RouteInfo {
+        difficulty_pct: r.difficulty_pct,
+        curve_max_deg: r.curve_max_deg,
+        stats: track.stats(),
+        dropped_points,
+    }
+}
+
+/// The stored settings of route program `id`; `None` if it is unknown or no route.
+fn db_route_info(db: &Db, id: i64) -> Result<Option<RouteInfo>> {
+    Ok(db.get_program(id)?.and_then(|p| p.route))
+}
+
+/// Points per route in `route_shapes`: enough for a thumbnail.
+const SHAPE_POINTS: usize = 60;
+
+/// Height profiles of all routes as thumbnails for the program list, by program id. The full track is too big for that.
+async fn route_shapes(State(s): State<AppState>) -> ApiResult<Json<std::collections::BTreeMap<i64, Vec<f32>>>> {
+    Ok(Json(blocking(&s.db, |db| db.route_outlines(SHAPE_POINTS)).await?))
+}
+
+async fn get_route_track(State(s): State<AppState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<route::Route>> {
+    let track = blocking(&s.db, move |db| db.get_route_track(id)).await?;
+    track.map(Json).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Keine Strecke".into()))
 }
 
 async fn delete_program(State(s): State<AppState>, ApiPath(id): ApiPath<i64>) -> ApiResult<StatusCode> {
@@ -882,6 +1052,224 @@ mod tests {
         assert_eq!(list.as_array().unwrap().len(), 4);
     }
 
+    /// A straight 1 km GPX climbing 10 m.
+    fn kilometre_gpx() -> String {
+        let pts: String = (0..=100)
+            .map(|i| format!(r#"<trkpt lat="{}" lon="11"><ele>{}</ele></trkpt>"#, 47.0 + f64::from(i) * 0.00009, 500.0 + f64::from(i) * 0.1))
+            .collect();
+        format!(
+            r#"<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>{pts}</trkseg></trk></gpx>"#
+        )
+    }
+
+    #[tokio::test]
+    async fn shapes_list_only_routes() {
+        let app = router(state());
+        let (st, _, r) = call(&app, "GET", "/api/programs/shapes", None).await;
+        assert_eq!((st, r), (StatusCode::OK, json!({})));
+        let body = json!({"name": "Hügel", "difficulty_pct": 50, "curve_max_deg": 70, "gpx": kilometre_gpx()});
+        let (_, _, r) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+        let id = r["id"].as_i64().unwrap();
+        let (st, _, r) = call(&app, "GET", "/api/programs/shapes", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let shapes = r.as_object().unwrap();
+        assert_eq!(shapes.keys().collect::<Vec<_>>(), [&id.to_string()]);
+        assert_eq!(shapes[&id.to_string()].as_array().unwrap().len(), 60);
+    }
+
+    #[tokio::test]
+    async fn upload_route_creates_program_and_track() {
+        let app = router(state());
+        let body = json!({"name": "Hügel", "difficulty_pct": 50, "curve_max_deg": 70, "gpx": kilometre_gpx()});
+        let (st, _, r) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        let id = r["id"].as_i64().unwrap();
+        let length = r["route"]["stats"]["length_m"].as_f64().unwrap();
+        assert!((length - 1000.0).abs() < 10.0, "{length}");
+        let (st, _, t) = call(&app, "GET", &format!("/api/programs/{id}/track"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(t["ele"].as_array().unwrap().len(), 101);
+        let (_, _, d) = call(&app, "GET", &format!("/api/programs/{id}?person_id=1"), None).await;
+        assert_eq!(d["segments"].as_array().unwrap().len(), 0);
+        assert_eq!(d["total_secs"], 0);
+        assert!(d["elevation_preview"].is_null());
+        assert_eq!(d["program"]["route"]["difficulty_pct"], 50);
+        // Settings update keeps the track.
+        let body = json!({"id": id, "name": "Hügel 2", "difficulty_pct": 80, "curve_max_deg": 0});
+        let (st, _, r) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!(r["route"]["difficulty_pct"], 80);
+        assert_eq!(r["route"]["stats"]["length_m"].as_f64().unwrap(), length);
+        let (st, _, _) = call(&app, "GET", &format!("/api/programs/{id}/track"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, _, list) = call(&app, "GET", "/api/programs", None).await;
+        assert_eq!(list.as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn upload_route_too_large_says_so() {
+        let app = router(state());
+        let body = json!({"name": "X", "difficulty_pct": 50, "curve_max_deg": 70, "gpx": "x".repeat(MAX_GPX_BODY_BYTES)});
+        let (st, _, r) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(r["error"], "Die Datei ist größer als 10 MB");
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_bad_files() {
+        let app = router(state());
+        let no_ele = r#"<gpx><trk><trkseg><trkpt lat="47" lon="11"/><trkpt lat="47.01" lon="11"/></trkseg></trk></gpx>"#;
+        for gpx in [Some("kein xml"), Some(no_ele), None] {
+            let mut body = json!({"name": "X", "difficulty_pct": 50, "curve_max_deg": 70});
+            if let Some(g) = gpx {
+                body["gpx"] = json!(g);
+            }
+            let (st, _, r) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{gpx:?}");
+            let msg = r["error"].as_str().unwrap();
+            assert!(msg.contains("GPX") || msg.contains("Höhe"), "{msg}");
+        }
+        let body = json!({"name": "X", "difficulty_pct": 55, "curve_max_deg": 70, "gpx": kilometre_gpx()});
+        let (st, _, _) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        let body = json!({"id": 999, "name": "X", "difficulty_pct": 50, "curve_max_deg": 70});
+        let (st, _, _) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (_, _, list) = call(&app, "GET", "/api/programs", None).await;
+        assert_eq!(list.as_array().unwrap().len(), 4);
+        // Routes are not saved through the watt endpoint.
+        let body = json!({"name": "X", "blocks": [], "route": {"difficulty_pct": 50, "curve_max_deg": 0, "dropped_points": 0,
+            "stats": {"length_m": 1.0, "gain_m": 0.0, "max_ele_m": 0.0, "min_ele_m": 0.0}}});
+        let (st, _, r) = call(&app, "POST", "/api/programs", Some(body)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(r["error"], "Strecken über /api/programs/route speichern");
+    }
+
+    #[tokio::test]
+    async fn route_upload_to_wrong_id_is_404_and_changes_nothing() {
+        let st = state();
+        let watt = st.db.list_programs().unwrap()[0].clone();
+        let app = router(st.clone());
+        for id in [999, watt.id.unwrap()] {
+            let body = json!({"id": id, "name": "X", "difficulty_pct": 50, "curve_max_deg": 70, "gpx": kilometre_gpx()});
+            let (code, _, r) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "{id}");
+            assert_eq!(r["error"], "Unbekanntes Programm");
+        }
+        assert_eq!(st.db.list_programs().unwrap().len(), 4);
+        assert_eq!(st.db.get_program(watt.id.unwrap()).unwrap().unwrap(), watt);
+    }
+
+    #[tokio::test]
+    async fn watt_endpoint_refuses_to_overwrite_a_route() {
+        let st = state();
+        let app = router(st.clone());
+        let body = json!({"name": "R", "difficulty_pct": 50, "curve_max_deg": 70, "gpx": kilometre_gpx()});
+        let (_, _, r) = call(&app, "POST", "/api/programs/route", Some(body)).await;
+        let id = r["id"].as_i64().unwrap();
+        let body = json!({"id": id, "name": "X", "blocks": [{"repeat": 1, "steps": [
+            {"name": "S", "duration_secs": 60, "start_watts": 100, "end_watts": 100}]}]});
+        let (code, _, r) = call(&app, "POST", "/api/programs", Some(body)).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(r["error"], "Strecken über /api/programs/route speichern");
+        let p = st.db.get_program(id).unwrap().unwrap();
+        assert!(p.blocks.is_empty() && p.is_route() && p.name == "R");
+    }
+
+    #[tokio::test]
+    async fn track_of_watt_program_is_404() {
+        let st = state();
+        let id = st.db.list_programs().unwrap()[0].id.unwrap();
+        let app = router(st);
+        let (code, _, r) = call(&app, "GET", &format!("/api/programs/{id}/track"), None).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(r["error"], "Keine Strecke");
+        let (code, _, _) = call(&app, "GET", "/api/programs/999/track", None).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn functest_api_lifecycle() {
+        let app = router(state());
+        let (st, _, _) = call(&app, "POST", "/api/service/functest", Some(json!({"extras": false}))).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, _, r) = call(&app, "POST", "/api/service/functest", Some(json!({"extras": false}))).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(r["error"].is_string());
+        let (st, _, _) = call(&app, "POST", "/api/service/functest/abort", None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let mut id = None;
+        for _ in 0..200 {
+            let (st, _, list) = call(&app, "GET", "/api/service/functests", None).await;
+            assert_eq!(st, StatusCode::OK);
+            if let Some(first) = list.as_array().unwrap().first() {
+                id = first["id"].as_i64();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let id = id.expect("stored function test");
+        let (st, _, detail) = call(&app, "GET", &format!("/api/service/functests/{id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail["report"]["aborted"], true);
+        let (st, headers, _) = call_bytes(&app, "GET", &format!("/api/service/functests/{id}/log"), &[], vec![]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        let disposition = headers[header::CONTENT_DISPOSITION].to_str().unwrap();
+        assert!(disposition.starts_with("attachment; filename=\"funktionstest-"), "{disposition}");
+        let (st, _, _) = call(&app, "DELETE", &format!("/api/service/functests/{id}"), None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, _, _) = call(&app, "DELETE", &format!("/api/service/functests/{id}"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _, r) = call(&app, "GET", &format!("/api/service/functests/{id}"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(r["error"], "Unbekannter Funktionstest");
+        let (st, _, _) = call(&app, "GET", &format!("/api/service/functests/{id}/log"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn functest_abort_without_test_is_204() {
+        let app = router(state());
+        let (st, _, _) = call(&app, "POST", "/api/service/functest/abort", None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn functest_start_refused_during_ride() {
+        let app = router(state());
+        let (_, _, p) = call(&app, "POST", "/api/persons", Some(json!({"name": "Alice"}))).await;
+        let (st, _, _) = call(&app, "POST", "/api/rides", Some(json!({"person_id": p["id"]}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call(&app, "POST", "/api/service/functest", Some(json!({"extras": true}))).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn functest_api_checks_origin() {
+        let app = router(state());
+        let (st, _) = call_with(
+            &app,
+            "POST",
+            "/api/service/functest",
+            &[("origin", "http://evil.example")],
+            Some(json!({"extras": false})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn ride_start_during_functest_is_409() {
+        let app = router(state());
+        let (_, _, p) = call(&app, "POST", "/api/persons", Some(json!({"name": "Bob"}))).await;
+        let (st, _, _) = call(&app, "POST", "/api/service/functest", Some(json!({"extras": false}))).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, _, _) = call(&app, "POST", "/api/rides", Some(json!({"person_id": p["id"]}))).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        call(&app, "POST", "/api/service/functest/abort", None).await;
+    }
+
     #[tokio::test]
     async fn second_ride_start_conflicts() {
         let app = router(state());
@@ -920,6 +1308,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn theme_and_font_files_are_served() {
+        let app = router(state());
+        for (uri, expected) in [
+            ("/themes.css", "text/css"),
+            ("/theme-boot.js", "text/javascript"),
+            ("/fonts/fonts.css", "text/css"),
+            ("/fonts/hanken-grotesk-latin-700.woff2", "font/woff2"),
+        ] {
+            let (st, headers, _) = call_bytes(&app, "GET", uri, &[], vec![]).await;
+            assert_eq!(st, StatusCode::OK, "{uri}");
+            assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with(expected), "{uri}");
+        }
+    }
+
+    #[tokio::test]
     async fn static_files_are_revalidated_and_tests_hidden() {
         let app = router(state());
         for uri in ["/", "/app.js", "/style.css", "/some/spa/route"] {
@@ -937,6 +1340,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_are_gzipped_when_the_browser_accepts_it() {
+        let app = router(state());
+        let get = |uri: &str, encoding: Option<&str>| {
+            let mut req = Request::builder().uri(uri).header(header::HOST, "localhost");
+            if let Some(e) = encoding {
+                req = req.header(header::ACCEPT_ENCODING, e);
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let plain = get("/style.css", None).await.unwrap();
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain = plain.into_body().collect().await.unwrap().to_bytes();
+        // A tiny answer stays plain: gzip would only make it bigger.
+        let tiny = get("/api/version", Some("gzip")).await.unwrap();
+        assert!(tiny.headers().get(header::CONTENT_ENCODING).is_none());
+        let packed = get("/style.css", Some("gzip, deflate, br")).await.unwrap();
+        assert_eq!(packed.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let packed = packed.into_body().collect().await.unwrap().to_bytes();
+        // The gzip magic number, and much smaller than the stylesheet itself.
+        assert_eq!(&packed[..2], &[0x1f, 0x8b]);
+        assert!(packed.len() * 3 < plain.len(), "{} vs {}", packed.len(), plain.len());
+    }
+
+    #[tokio::test]
     async fn program_detail_includes_segments() {
         let st = state();
         let program = Program {
@@ -949,6 +1376,7 @@ mod tests {
                     crate::program::Step { name: "leicht".into(), duration_secs: 230, start_watts: 80, end_watts: 80 },
                 ],
             }],
+            route: None,
         };
         let id = st.db.save_program(&program).unwrap();
         let app = router(st);
@@ -987,7 +1415,7 @@ mod tests {
     async fn person_with_rides(st: &AppState, name: &str, rides: u32) -> i64 {
         let id = st.db.add_person(name).unwrap();
         for _ in 0..rides {
-            let ride = st.db.start_ride(id, None, 1000).unwrap().0;
+            let ride = st.db.start_ride(id, None, 1000, None).unwrap().0;
             st.db
                 .add_sample(
                     ride,
@@ -1007,11 +1435,13 @@ mod tests {
                         target_watts: 50,
                         at_unix_ms: None,
                         strap_pulse: None,
+                        route_m: None,
+                        gear: None,
                     },
                 )
                 .unwrap();
             st.db.finish_ride(ride, &crate::db::RideSummary {
-                id: ride, person_id: id, program_name: None, started_at: 1000, ride_secs: 1,
+                id: ride, person_id: id, program_name: None, program_id: None, started_at: 1000, ride_secs: 1,
                 avg_watts: 50, max_watts: 50, avg_pulse: None, max_pulse: None,
                 distance_m: 0.0, energy_kj: 0.0, finished: true, ended_at: Some(1001),
                 avg_rpm: Some(80), max_rpm: Some(80),
@@ -1038,6 +1468,39 @@ mod tests {
         assert_eq!(r["error"], "Unbekannte Fahrt");
         assert_eq!(st.db.list_rides(person).unwrap().len(), 1);
         assert_eq!(st.db.get_ride(rides[1].id).unwrap().unwrap().samples.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn route_ride_detail_carries_route_and_sample_positions() {
+        let st = state();
+        let pts: Vec<[f64; 3]> = (0..=100).map(|i| [f64::from(i) * 10.0, 0.0, 100.0 + f64::from(i) * 0.1]).collect();
+        let track = crate::route::from_local(&pts).unwrap().0;
+        let info = crate::program::RouteInfo { difficulty_pct: 50, curve_max_deg: 0, stats: track.stats(), dropped_points: 0 };
+        let program = st.db.save_route_program(None, "Berg", &info, Some(&track)).unwrap();
+        let program = st.db.get_program(program).unwrap().unwrap();
+        let person = st.db.add_person("Bob").unwrap();
+        let profile = track.profile(crate::db::ROUTE_PROFILE_STEP_M);
+        let ride = st.db.start_ride(person, Some(&program), 1000, Some(&profile)).unwrap().0;
+        let sample = crate::session::Sample {
+            ride_secs: 1,
+            status: crate::protocol::Status {
+                pulse: 0, rpm: 80, speed_x10: 250, distance: 0, target_watts: 120, energy: 0,
+                elapsed_secs: 1, actual_watts: 120, recovery: false,
+            },
+            target_watts: 120,
+            at_unix_ms: None,
+            strap_pulse: None,
+            route_m: Some(7.5),
+            gear: Some(9),
+        };
+        st.db.add_sample(ride, &sample).unwrap();
+        let (code, _, body) = call(&router(st), "GET", &format!("/api/rides/{ride}"), None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["route"]["step_m"], 50.0);
+        assert_eq!(body["route"]["reached_m"], 7.5);
+        assert_eq!(body["route"]["ele"].as_array().unwrap().len(), profile.len());
+        assert_eq!(body["samples"][0]["route_m"], 7.5);
+        assert_eq!(body["samples"][0]["gear"], 9);
     }
 
     #[tokio::test]
@@ -1598,9 +2061,10 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["server"]["version"], VERSION);
         assert_eq!(body["server"]["started_at_ms"], 1);
-        assert_eq!(body["db"]["schema_version"], 6);
+        assert_eq!(body["db"]["schema_version"], 9);
         assert_eq!(body["db"]["programs"], 4);
-        assert_eq!(body["db"]["size_bytes"], 0);
+        assert_eq!(body["db"]["data_bytes"], 0);
+        assert_eq!(body["db"]["wal_bytes"], 0);
         assert_eq!(body["keys"], "off");
         assert_eq!(body["device_url"], "sim://");
         assert!(body["adapter"].is_null());

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { programPath, tracePath, scaleMax, appendPoint, mergeTrace, compareScale, downsample, gridSteps, nearestPoint, scrubTime, tooltipLeft, isHorizontalDrag, medianSpacing, cadenceMax, cadenceSteps, isTap } from './chart.js';
+import { programPath, tracePath, scaleMax, appendPoint, mergeTrace, compareScale, downsample, gridSteps, nearestPoint, scrubTime, tooltipLeft, isHorizontalDrag, medianSpacing, cadenceMax, cadenceSteps, isTap, labelsThatFit } from './chart.js';
 
 test('scaleMax rounds up', () => {
   assert.equal(scaleMax([{ start_watts: 150, end_watts: 150 }], []), 200);
@@ -188,4 +188,25 @@ test('isTap: a short press without moving is a tap', () => {
   assert.equal(isTap(3, 4, 200), true);
   assert.equal(isTap(11, 0, 100), false);
   assert.equal(isTap(0, 0, 600), false);
+});
+
+test('labelsThatFit keeps all labels when the axis is tall enough', () => {
+  // 200 px: lines 50 px apart, the top label below its line.
+  assert.deepEqual(labelsThatFit([50, 100, 150, 200], 200, 200, 13, true), [true, true, true, true]);
+});
+
+test('labelsThatFit drops the label that would overlap the top one', () => {
+  // 60 px: lines 15 px apart. 200 hangs below its line (0..13), 150 would sit at 2..15, 100 fits at 17..30.
+  assert.deepEqual(labelsThatFit([50, 100, 150, 200], 200, 60, 13, true), [true, true, false, true]);
+});
+
+test('labelsThatFit: a top label above its line only needs one label height of spacing', () => {
+  // max 220: 200 is not at the very top, so it sits above its line like the others.
+  assert.deepEqual(labelsThatFit([50, 100, 150, 200], 220, 66, 13, false), [true, true, true, true]);
+  // 44 px: lines 10 px apart, every other label fits.
+  assert.deepEqual(labelsThatFit([50, 100, 150, 200], 220, 44, 13, false), [false, true, false, true]);
+});
+
+test('labelsThatFit without an axis height shows everything', () => {
+  assert.deepEqual(labelsThatFit([60, 90, 120], 120, 0, 15, true), [true, true, true]);
 });

@@ -125,7 +125,8 @@ async function main() {
   console.log('Training selection');
   await page.goto(`${base}/#/riders`);
   await page.getByRole('button', { name: 'Bob', exact: true }).click();
-  await page.getByRole('button', { name: /^Pyramide/ }).waitFor();
+  await page.getByRole('button', { name: /^Pyramide/ }).click();
+  await page.getByText(/gefahren/).waitFor();
   await shot(page, 'training-select.png');
   console.log('Programs and history');
   await show(page, `#/programs/${pyramid.id}`);
@@ -134,6 +135,13 @@ async function main() {
   await show(page, '#/history');
   await page.getByRole('button', { name: 'Vergleichen' }).waitFor();
   await shot(page, 'history.png');
+  // A week with rides and a comparison with the week before. Early in the week the current one has no ride yet.
+  await show(page, '#/stats');
+  await page.getByRole('button', { name: 'Woche', exact: true }).click();
+  await page.locator('.stats-bar.selected').waitFor();
+  if (await page.locator('.stats-ride').count() === 0) await page.locator('.stats-bar').nth(-2).click();
+  await page.locator('.stats-ride').first().waitFor();
+  await shot(page, 'statistik.png');
   await show(page, `#/history/${newest.id}`);
   await page.getByRole('button', { name: 'Fahrt löschen' }).waitFor();
   // The chart with elevation strip and recovery sits below the figures.
@@ -142,13 +150,15 @@ async function main() {
   await show(page, `#/history/compare/${newest.id}/${oldest.id}`);
   await page.locator('.compare-table').waitFor();
   await shot(page, 'compare.png');
-  await show(page, '#/riders');
-  await page.getByRole('button', { name: /^Pyramide/ }).click();
-  await page.getByText('Training starten').waitFor();
-  await page.getByText(/gefahren/).waitFor();
-  await shot(page, 'start-dialog.png');
-  await page.getByText('Training starten').click();
-  await page.waitForURL(/#\/ride$/);
+  const phone = await (await browser.newContext(IPHONE)).newPage();
+  await phone.goto(`${base}/#/riders`);
+  await phone.getByRole('button', { name: 'Bob', exact: true }).click();
+  await phone.getByRole('button', { name: /^Pyramide/ }).click();
+  await phone.locator('.sheet').getByText(/gefahren/).waitFor();
+  await shot(phone, 'start-dialog.png');
+  await phone.getByText('Training starten').click();
+  await phone.waitForURL(/#\/ride$/);
+  await show(page, '#/ride');
 
   console.log(`Waiting for ride time ${Math.floor(titleAt / 60)}:${String(titleAt % 60).padStart(2, '0')}`);
   const deadline = Date.now() + (titleAt + 600) * 1000;
@@ -156,9 +166,6 @@ async function main() {
     if (Date.now() > deadline) throw new Error('ride did not reach the title time');
     await page.waitForTimeout(1000);
   }
-  const phone = await (await browser.newContext(IPHONE)).newPage();
-  await phone.goto(`${base}/`);
-  await phone.waitForURL(/#\/ride$/);
   await phone.locator('.chart-time').first().waitFor();
   await Promise.all([shot(page, 'training-ipad.png'), shot(phone, 'training-iphone.png')]);
 

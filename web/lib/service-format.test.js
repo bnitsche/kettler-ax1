@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { durationText, bytesText, traceLine, keysText, countText, bluetoothText } from './service-format.js';
+import { durationText, dbSizeText, traceLine, keysText, countText, bluetoothText } from './service-format.js';
 
 test('durationText rounds to minutes, hours and days', () => {
   assert.equal(durationText(30_000), 'unter 1 min');
@@ -10,10 +10,9 @@ test('durationText rounds to minutes, hours and days', () => {
   assert.equal(durationText(86_400_000), '1 Tag');
 });
 
-test('bytesText uses German decimals', () => {
-  assert.equal(bytesText(0), '0 B');
-  assert.equal(bytesText(812_000), '812 kB');
-  assert.equal(bytesText(2_400_000), '2,4 MB');
+test('dbSizeText shows data and log in MB', () => {
+  assert.equal(dbSizeText(584_000, 4_120_000), '0,6 / 4,1 MB');
+  assert.equal(dbSizeText(12_300_000, 0), '12,3 / 0,0 MB');
 });
 
 test('traceLine formats time, class and prefix', () => {

@@ -6,11 +6,13 @@ import * as ride from './screens/ride.js';
 import * as programs from './screens/programs.js';
 import * as history from './screens/history.js';
 import * as service from './screens/service.js';
+import * as stats from './screens/stats.js';
 import { canLeave, setBeforeLeave } from './lib/nav.js';
 import { api } from './lib/api.js';
 import { el } from './lib/dom.js';
 import { versionText, isNewer } from './lib/version.js';
 import { bannerText } from './lib/recovery.js';
+import { deviceName } from './lib/device-name.js';
 
 const root = document.getElementById('app');
 const menu = document.getElementById('menu');
@@ -28,6 +30,8 @@ const routes = [
   [/^#\/history$/, () => history.list],
   [/^#\/history\/compare\/(\d+)\/(\d+)$/, () => history.compare],
   [/^#\/history\/(\d+)$/, () => history.detail],
+  [/^#\/stats$/, () => stats],
+  [/^#\/stats\/ride\/(\d+)$/, () => history.detail],
   [/^#\/service$/, () => service],
 ];
 
@@ -70,6 +74,18 @@ async function initVersion() {
     if (newVersion) renderVersion();
   });
 }
+
+// ---- Connected ergometer, top left in the menu -------------------------------------------
+const menuDevice = document.getElementById('menu-device');
+
+function renderDevice(view) {
+  const name = deviceName(view);
+  if (menuDevice.textContent !== name) menuDevice.textContent = name;
+  menuDevice.classList.toggle('on', Boolean(view && view.connected));
+}
+
+live.onLive(renderDevice);
+live.onConnection((online) => { if (!online) renderDevice(null); });
 
 function highlightMenu(hash) {
   for (const a of menu.querySelectorAll('a[data-section]')) {

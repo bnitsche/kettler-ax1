@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rideState, loadFinished } from './history.js';
+import { rideState, loadFinished, backTarget, routeSummary } from './history.js';
 
 test('rideState', () => {
   assert.equal(rideState({ id: 3, finished: true }, null, false), 'finished');
@@ -33,4 +33,39 @@ test('loadFinished gives up after five retries and returns the last detail', asy
 test('loadFinished passes errors on', async () => {
   const load = async () => { throw new Error('weg'); };
   await assert.rejects(loadFinished(load, { sleep: async () => {} }), /weg/);
+});
+
+test('backTarget leads back to where the ride was opened', () => {
+  assert.deepEqual(backTarget('#/history/7'), { href: '#/history', text: 'Zurück zum Verlauf' });
+  assert.deepEqual(backTarget('#/history/compare/1/2'), { href: '#/history', text: 'Zurück zum Verlauf' });
+  assert.deepEqual(backTarget('#/stats/ride/7'), { href: '#/stats', text: 'Zurück zur Statistik' });
+});
+
+const routeDetail = (distance_m, ride_secs, reached_m, length_m = 22500) => ({
+  summary: { distance_m, ride_secs, elevation_gain_m: 410.4 },
+  route: { length_m, reached_m, step_m: 10, ele: [] },
+});
+
+test('routeSummary of a finished route ride', () => {
+  assert.deepEqual(routeSummary(routeDetail(22500, 3600, 22495)),
+    { km: 22.5, of: 22.5, gain: 410.4, avgKmh: 22.5, complete: true });
+});
+
+test('routeSummary of an aborted route ride shows the progress', () => {
+  const r = routeSummary(routeDetail(12400, 2000, 12400));
+  assert.equal(r.km, 12.4);
+  assert.equal(r.of, 22.5);
+  assert.equal(r.complete, false);
+});
+
+test('routeSummary rounds the average speed to one decimal', () => {
+  assert.equal(routeSummary(routeDetail(10000, 2000, 10000)).avgKmh, 18);
+  assert.equal(routeSummary(routeDetail(10000, 3000, 10000)).avgKmh, 12);
+  assert.equal(routeSummary(routeDetail(7777, 1999, 7777)).avgKmh, 14);
+  assert.equal(routeSummary(routeDetail(7000, 1999, 7000)).avgKmh, 12.6);
+});
+
+test('routeSummary without time or route', () => {
+  assert.equal(routeSummary(routeDetail(0, 0, 0)).avgKmh, 0);
+  assert.equal(routeSummary({ summary: {}, route: null }), null);
 });

@@ -1,0 +1,213 @@
+/* The colours of the app: one set per background, chosen on the service page (tab "Darstellung") and stored per
+   device. style.css only uses these variables. lib/theme.test.js holds every text and curve colour to a contrast of
+   4.5:1 on every background; a new background needs a block here and an entry in lib/theme.js.
+
+   --bg page, --tile surface of what can be tapped or belongs together, --tile-2 a control on such a surface,
+   --sel a chosen entry, --line frames, --text / --muted, --target / --target-2 (overridden target), --pulse,
+   --cadence, --elevation, --ok, --go (button that continues), --danger (fill) with --danger-text and --danger-bg,
+   --on-*: text on that fill, --cmp-a / --cmp-b the two rides of a comparison, --level-0..4 load from easy to hard (areas) and --level-0-text..4 the same for
+   text,
+   --sky / --sky-low the sky of the elevation grid, --status-strip behind the iOS clock, --press a pressed button. */
+
+/* Shared by the dark backgrounds; "Hell" replaces all of it below. */
+:root {
+  color-scheme: dark;
+  --text: #F2F6F4;
+  --target: #8CCBFF;
+  --target-2: #D3EBFF;
+  --pulse: #FF9E8A;
+  --cadence: #F1D580;
+  --elevation: #9ADBB0;
+  --ok: #7FD9A6;
+  --go: #1F7A4D;
+  --danger: #C8343A;
+  --danger-text: #FFA9A6;
+  --on-pulse: #2A0A0A;
+  --on-ok: #06210F;
+  --on-fill: #FFFFFF;
+  --cmp-a: #FFB84D;
+  --cmp-b: #5FDCCB;
+  --level-0: #7FB3FF;
+  --level-1: #5FD39A;
+  --level-2: #F2D45C;
+  --level-3: #FF9F43;
+  --level-4: #E5484D;
+  --level-0-text: #7FB3FF;
+  --level-1-text: #5FD39A;
+  --level-2-text: #F2D45C;
+  --level-3-text: #FF9F43;
+  --level-4-text: #FF9A9D;
+  --status-strip: transparent;
+  --press: brightness(1.35);
+}
+
+:root, [data-theme="nachtblau"] {
+  --bg: #131F3D;
+  --tile: #1F2E54;
+  --tile-2: #304068;
+  --sel: #2C4169;
+  --line: #4D5F8C;
+  --muted: #A9B6D3;
+  --danger-bg: #49253C;
+  --on-accent: #131F3D;
+  --sky: #131F3D;
+  --sky-low: #304068;
+}
+
+[data-theme="schwarz"] {
+  --bg: #000000;
+  --tile: #1A1D20;
+  --tile-2: #2D3237;
+  --sel: #28323B;
+  --line: #50575F;
+  --muted: #A4ABB3;
+  --danger-bg: #3C1011;
+  --on-accent: #000000;
+  --sky: #000000;
+  --sky-low: #2D3237;
+}
+
+[data-theme="anthrazit"] {
+  --bg: #151719;
+  --tile: #24272A;
+  --tile-2: #363A3E;
+  --sel: #2D3843;
+  --line: #565C63;
+  --muted: #A9AFB6;
+  --danger-bg: #472427;
+  --on-accent: #151719;
+  --sky: #151719;
+  --sky-low: #363A3E;
+}
+
+[data-theme="graphit"] {
+  --bg: #25282C;
+  --tile: #34383E;
+  --tile-2: #43484F;
+  --sel: #3F4A55;
+  --line: #5D646D;
+  --muted: #B2B8C0;
+  --danger-bg: #562C30;
+  --on-accent: #25282C;
+  --sky: #25282C;
+  --sky-low: #43484F;
+}
+
+[data-theme="steingrau"] {
+  --bg: #35383C;
+  --tile: #404448;
+  --tile-2: #4C5055;
+  --sel: #45525F;
+  --line: #6F757D;
+  --muted: #C8CDD3;
+  --danger-bg: #5C2F34;
+  --on-accent: #35383C;
+  --sky: #35383C;
+  --sky-low: #4C5055;
+}
+
+[data-theme="schiefer"] {
+  --bg: #28313C;
+  --tile: #364150;
+  --tile-2: #445061;
+  --sel: #3B4F66;
+  --line: #627084;
+  --muted: #B7C2CF;
+  --danger-bg: #582E38;
+  --on-accent: #28313C;
+  --sky: #28313C;
+  --sky-low: #445061;
+}
+
+[data-theme="tiefblau"] {
+  --bg: #081120;
+  --tile: #142137;
+  --tile-2: #22324C;
+  --sel: #1B3555;
+  --line: #445878;
+  --muted: #9FB0C9;
+  --danger-bg: #3F1824;
+  --on-accent: #081120;
+  --sky: #081120;
+  --sky-low: #22324C;
+}
+
+[data-theme="ozeanblau"] {
+  --bg: #0B2850;
+  --tile: #163764;
+  --tile-2: #244777;
+  --sel: #1B4A83;
+  --line: #4B6CA2;
+  --muted: #A9BEDE;
+  --danger-bg: #4A2540;
+  --on-accent: #0B2850;
+  --sky: #0B2850;
+  --sky-low: #244777;
+}
+
+[data-theme="stahlblau"] {
+  --bg: #26385A;
+  --tile: #304468;
+  --tile-2: #3B5076;
+  --sel: #33527C;
+  --line: #6078A3;
+  --muted: #BCC9DF;
+  --danger-bg: #552E42;
+  --on-accent: #26385A;
+  --sky: #26385A;
+  --sky-low: #3B5076;
+}
+
+[data-theme="kobalt"] {
+  --bg: #172A70;
+  --tile: #233784;
+  --tile-2: #324694;
+  --sel: #294C9E;
+  --line: #5A6EBB;
+  --muted: #B9C5EC;
+  --danger-bg: #55265A;
+  --on-accent: #172A70;
+  --sky: #172A70;
+  --sky-low: #324694;
+}
+
+[data-theme="hell"] {
+  color-scheme: light;
+  --bg: #EDF1F2;
+  --tile: #FFFFFF;
+  --tile-2: #DFE7E9;
+  --sel: #D8E8F6;
+  --line: #9DB0B5;
+  --text: #12262C;
+  --muted: #4A6067;
+  --target: #0B62B0;
+  --target-2: #083E72;
+  --go: #1F7A4D;
+  --danger: #C8343A;
+  --on-fill: #FFFFFF;
+  --pulse: #C23A22;
+  --cadence: #946200;
+  --elevation: #1D7A45;
+  --ok: #17744A;
+  --danger-text: #B3231F;
+  --danger-bg: #FBE3E1;
+  --on-accent: #FFFFFF;
+  --on-pulse: #FFFFFF;
+  --on-ok: #FFFFFF;
+  --cmp-a: #A34E00;
+  --cmp-b: #00736A;
+  --level-0: #4C8FDD;
+  --level-1: #2FA36D;
+  --level-2: #D6A400;
+  --level-3: #E0701A;
+  --level-4: #C9303A;
+  --level-0-text: #0B62B0;
+  --level-1-text: #17744A;
+  --level-2-text: #7D5A00;
+  --level-3-text: #A34E00;
+  --level-4-text: #B3231F;
+  --sky: #C3D6E0;
+  --sky-low: #EDF1F2;
+  --status-strip: #12262C;
+  --press: brightness(.9);
+}

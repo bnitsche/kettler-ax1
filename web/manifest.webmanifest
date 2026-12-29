@@ -1,13 +1,13 @@
 {
-  "name": "Kettler AX1",
-  "short_name": "Kettler AX1",
+  "name": "Kettler",
+  "short_name": "Kettler",
   "lang": "de",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "landscape",
-  "background_color": "#0e1013",
-  "theme_color": "#0e1013",
+  "background_color": "#131F3D",
+  "theme_color": "#131F3D",
   "icons": [
     { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
   ]

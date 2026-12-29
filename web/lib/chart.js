@@ -127,6 +127,27 @@ export function gridSteps(maxWatts) {
   return out;
 }
 
+/**
+ * Which axis labels can be shown without overlapping on an axis `heightPx` tall: one boolean per value of
+ * `steps` (ascending). Each label is `labelPx` tall and sits above its line, except the highest one when
+ * `topBelow` (a line at the very top, label below it). Goes from the top down, so the highest label (the one
+ * with the unit) always stays. Without a height (not laid out yet) all labels are shown.
+ */
+export function labelsThatFit(steps, max, heightPx, labelPx, topBelow) {
+  if (!heightPx) return steps.map(() => true);
+  const shown = steps.map(() => false);
+  let taken = -Infinity;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const y = heightPx - (steps[i] / max) * heightPx;
+    const below = topBelow && i === steps.length - 1;
+    const from = below ? y : y - labelPx;
+    if (from < taken) continue;
+    shown[i] = true;
+    taken = below ? y + labelPx : y;
+  }
+  return shown;
+}
+
 /** The point of `points` (sorted by t) closest to `t`; the earlier one on a tie. Null when empty. */
 export function nearestPoint(points, t) {
   if (!points || points.length === 0) return null;

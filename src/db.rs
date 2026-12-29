@@ -1,21 +1,24 @@
 //! SQLite storage for persons, programs and rides. Synchronous; async callers
 //! use `tokio::task::spawn_blocking`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::elevation::{ElevationParams, ElevationPreview, heights, preview};
-use crate::program::{FlatSegment, Program, templates};
+use crate::program::{FlatSegment, Program, RouteInfo, templates};
+use crate::functest_report::Report;
 use crate::protocol::{DeviceLimits, Status};
+use crate::route::Route;
 use crate::session::Sample;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Version 1. Never change it: later versions migrate from it.
 const SCHEMA_V1: &str = "
@@ -117,9 +120,49 @@ ALTER TABLE samples ADD COLUMN strap_pulse INTEGER;
 ALTER TABLE recoveries ADD COLUMN source TEXT NOT NULL DEFAULT 'cockpit';
 ";
 
-const RIDE_COLUMNS: &str = "id, person_id, program_name, started_at, ride_secs, avg_watts, \
+/// Version 7: programs of kind route (settings as JSON in `route`, the processed geometry in
+/// `track`) and the columns a route ride records.
+const MIGRATE_V7: &str = "
+ALTER TABLE programs ADD COLUMN route TEXT;
+ALTER TABLE programs ADD COLUMN track TEXT;
+ALTER TABLE rides ADD COLUMN route_profile TEXT;
+ALTER TABLE samples ADD COLUMN route_m REAL;
+ALTER TABLE samples ADD COLUMN gear INTEGER;
+";
+
+/// Version 8: rides reference their program by id, so renaming a program keeps its rides
+/// together. Existing rides are matched by name (the lowest id wins); those without a match
+/// keep `NULL` and stay grouped by their snapshot name.
+const MIGRATE_V8: &str = "
+ALTER TABLE rides ADD COLUMN program_id INTEGER;
+UPDATE rides SET program_id = (SELECT MIN(id) FROM programs WHERE name = rides.program_name)
+    WHERE program_name IS NOT NULL;
+";
+
+/// Version 9: stored results of the guided device function test.
+const MIGRATE_V9: &str = "
+CREATE TABLE function_tests (
+    id INTEGER PRIMARY KEY,
+    started_at_ms INTEGER NOT NULL,
+    device_id TEXT,
+    firmware TEXT,
+    app_version TEXT NOT NULL,
+    aborted INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    report TEXT NOT NULL,
+    log TEXT NOT NULL
+);
+";
+
+/// Distance between the heights of a route ride's stored profile.
+pub const ROUTE_PROFILE_STEP_M: f64 = 50.0;
+
+/// The program's name is the current one while the program exists, else the snapshot's.
+const RIDE_COLUMNS: &str = "id, person_id, \
+     COALESCE((SELECT name FROM programs WHERE id = rides.program_id), program_name), \
+     started_at, ride_secs, avg_watts, \
      max_watts, avg_pulse, max_pulse, distance_m, energy_kj, finished, ended_at, \
-     avg_rpm, max_rpm, weight_kg, flat_watts, elevation_gain_m";
+     avg_rpm, max_rpm, weight_kg, flat_watts, elevation_gain_m, program_id";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Person {
@@ -180,7 +223,10 @@ const MAX_FLAT_WATTS: u16 = 300;
 pub struct RideSummary {
     pub id: i64,
     pub person_id: i64,
+    /// The program's current name; the snapshot's once the program is gone.
     pub program_name: Option<String>,
+    /// `None` for free rides and rides whose program was deleted.
+    pub program_id: Option<i64>,
     pub started_at: i64,
     pub ride_secs: u32,
     pub avg_watts: u16,
@@ -215,8 +261,71 @@ pub struct RideDetail {
     pub recoveries: Vec<Recovery>,
     /// Height in metres after each sample, aligned with `samples`.
     pub elevation_m: Vec<f32>,
-    /// The program's elevation if ridden on target; `None` without a program.
+    /// The program's elevation if ridden on target; `None` without a program and on routes.
     pub elevation_preview: Option<ElevationPreview>,
+    /// The route of a route ride, from its snapshot.
+    pub route: Option<RideRoute>,
+}
+
+/// A route as a ride stored it: the condensed height profile and how far it got.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RideRoute {
+    pub length_m: f64,
+    /// The largest position of the samples.
+    pub reached_m: f64,
+    pub step_m: f64,
+    /// Heights every `step_m` from the start.
+    pub ele: Vec<f32>,
+}
+
+/// `rides.route_profile`: heights every `step_m` along the route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RouteProfile {
+    step_m: f64,
+    ele: Vec<f32>,
+}
+
+impl RouteProfile {
+    /// Unreadable profiles count as none (the ride is then shown like a watt ride).
+    fn parse(ride_id: i64, json: Option<String>) -> Option<Self> {
+        let p: Self = match serde_json::from_str(&json?) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("ride {ride_id} has an invalid route profile: {e}");
+                return None;
+            }
+        };
+        (p.step_m > 0.0 && !p.ele.is_empty()).then_some(p)
+    }
+
+    /// Height at `at_m`, interpolated linearly; held at the ends.
+    fn height_at(&self, at_m: f64) -> f64 {
+        let x = (at_m / self.step_m).max(0.0);
+        let i = x.floor() as usize;
+        match (self.ele.get(i), self.ele.get(i + 1)) {
+            (Some(&a), Some(&b)) => f64::from(a) + (f64::from(b) - f64::from(a)) * (x - i as f64),
+            _ => f64::from(*self.ele.last().expect("profile not empty")),
+        }
+    }
+
+    /// The climbing along the profile up to `upto_m`: the sum of its rises.
+    fn gain_until(&self, upto_m: f64) -> f64 {
+        let mut gain = 0.0;
+        let mut prev = f64::from(self.ele[0]);
+        for (i, &h) in self.ele.iter().enumerate().skip(1) {
+            if i as f64 * self.step_m >= upto_m {
+                break;
+            }
+            gain += (f64::from(h) - prev).max(0.0);
+            prev = f64::from(h);
+        }
+        gain + (self.height_at(upto_m) - prev).max(0.0)
+    }
+}
+
+/// The largest route position of the samples; 0 without any.
+fn reached_m(samples: &[Sample]) -> f64 {
+    samples.iter().filter_map(|s| s.route_m).fold(0.0, f64::max)
 }
 
 /// A recovery measurement stored with a ride (see `crate::recovery`).
@@ -345,6 +454,8 @@ pub enum RestoreError {
     TooNew,
     #[error("Während einer Fahrt nicht möglich")]
     RideRunning,
+    #[error("Es läuft gerade ein Funktionstest")]
+    TestRunning,
     #[error("Speicherfehler: {0}")]
     Storage(String),
 }
@@ -408,6 +519,48 @@ pub fn inspect_backup(src: &Path) -> Result<BackupInfo, RestoreError> {
     count_backup(&conn, version).map_err(invalid)
 }
 
+/// A finished function test to store.
+pub struct NewFunctionTest {
+    pub started_at_ms: i64,
+    pub device_id: Option<String>,
+    pub firmware: Option<String>,
+    pub app_version: String,
+    pub report: Report,
+    pub log: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FunctionTestSummary {
+    pub id: i64,
+    pub started_at_ms: i64,
+    pub device_id: Option<String>,
+    pub firmware: Option<String>,
+    pub app_version: String,
+    pub aborted: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FunctionTestDetail {
+    #[serde(flatten)]
+    pub summary: FunctionTestSummary,
+    pub report: Report,
+}
+
+const FUNCTION_TEST_COLUMNS: &str = "id, started_at_ms, device_id, firmware, app_version, aborted, summary";
+
+fn function_test_summary(r: &Row) -> rusqlite::Result<FunctionTestSummary> {
+    Ok(FunctionTestSummary {
+        id: r.get(0)?,
+        started_at_ms: r.get(1)?,
+        device_id: r.get(2)?,
+        firmware: r.get(3)?,
+        app_version: r.get(4)?,
+        aborted: r.get(5)?,
+        summary: r.get(6)?,
+    })
+}
+
 fn clean_name(name: &str) -> Result<&str, PersonError> {
     let name = name.trim();
     if name.is_empty() {
@@ -436,6 +589,7 @@ fn ride_from_row(row: &Row) -> rusqlite::Result<RideSummary> {
         weight_kg: row.get(15)?,
         flat_watts: row.get(16)?,
         elevation_gain_m: row.get(17)?,
+        program_id: row.get(18)?,
     })
 }
 
@@ -449,10 +603,12 @@ fn stored_gain(conn: &Connection, ride_id: i64, params: &ElevationParams) -> Res
 
 fn program_from_row(row: &Row) -> Result<Program> {
     let blocks: String = row.get(2)?;
+    let route: Option<String> = row.get(3)?;
     Ok(Program {
         id: Some(row.get(0)?),
         name: row.get(1)?,
         blocks: serde_json::from_str(&blocks)?,
+        route: route.map(|r| serde_json::from_str(&r)).transpose()?,
     })
 }
 
@@ -476,8 +632,8 @@ fn recoveries_of(conn: &Connection, ride_id: i64) -> Result<Vec<Recovery>> {
 fn samples_of(conn: &Connection, ride_id: i64) -> Result<Vec<Sample>> {
     let mut stmt = conn.prepare(
         "SELECT ride_secs, pulse, rpm, speed_x10, distance, status_target_watts, energy, \
-         elapsed_secs, actual_watts, target_watts, unix_ms, strap_pulse FROM samples WHERE ride_id = ?1 \
-         ORDER BY ride_secs, rowid",
+         elapsed_secs, actual_watts, target_watts, unix_ms, strap_pulse, route_m, gear FROM samples \
+         WHERE ride_id = ?1 ORDER BY ride_secs, rowid",
     )?;
     let rows = stmt.query_map([ride_id], |r| {
         Ok(Sample {
@@ -496,6 +652,8 @@ fn samples_of(conn: &Connection, ride_id: i64) -> Result<Vec<Sample>> {
             target_watts: r.get(9)?,
             at_unix_ms: r.get(10)?,
             strap_pulse: r.get(11)?,
+            route_m: r.get(12)?,
+            gear: r.get(13)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -538,6 +696,9 @@ impl Db {
                     }
                 }
                 5 => tx.execute_batch(MIGRATE_V6)?,
+                6 => tx.execute_batch(MIGRATE_V7)?,
+                7 => tx.execute_batch(MIGRATE_V8)?,
+                8 => tx.execute_batch(MIGRATE_V9)?,
                 v => unreachable!("no migration from version {v}"),
             }
             version += 1;
@@ -594,6 +755,64 @@ impl Db {
         }
         drop(backup);
         count_backup(&live, SCHEMA_VERSION).map_err(|e| storage(e.into()))
+    }
+
+    // The other function-test methods are used by the web API (later task).
+    pub fn add_function_test(&self, t: &NewFunctionTest) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO function_tests (started_at_ms, device_id, firmware, app_version, aborted, summary, report, log)              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                t.started_at_ms,
+                t.device_id,
+                t.firmware,
+                t.app_version,
+                t.report.aborted,
+                t.report.summary,
+                serde_json::to_string(&t.report)?,
+                t.log
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Newest first.
+    pub fn list_function_tests(&self) -> Result<Vec<FunctionTestSummary>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {FUNCTION_TEST_COLUMNS} FROM function_tests ORDER BY started_at_ms DESC, id DESC"
+        ))?;
+        let rows = stmt.query_map([], function_test_summary)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_function_test(&self, id: i64) -> Result<Option<FunctionTestDetail>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                &format!("SELECT {FUNCTION_TEST_COLUMNS}, report FROM function_tests WHERE id = ?1"),
+                [id],
+                |r| Ok((function_test_summary(r)?, r.get::<_, String>(7)?)),
+            )
+            .optional()?;
+        row.map(|(summary, report)| Ok(FunctionTestDetail { summary, report: serde_json::from_str(&report)? }))
+            .transpose()
+    }
+
+    pub fn function_test_log(&self, id: i64) -> Result<Option<(FunctionTestSummary, String)>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                &format!("SELECT {FUNCTION_TEST_COLUMNS}, log FROM function_tests WHERE id = ?1"),
+                [id],
+                |r| Ok((function_test_summary(r)?, r.get::<_, String>(7)?)),
+            )
+            .optional()?)
+    }
+
+    /// `false` if the id is unknown.
+    pub fn delete_function_test(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM function_tests WHERE id = ?1", [id])? > 0)
     }
 
     pub fn list_persons(&self) -> Result<Vec<Person>> {
@@ -693,7 +912,7 @@ impl Db {
 
     pub fn list_programs(&self) -> Result<Vec<Program>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id, name, blocks FROM programs ORDER BY id")?;
+        let mut stmt = conn.prepare("SELECT id, name, blocks, route FROM programs ORDER BY id")?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -707,13 +926,17 @@ impl Db {
 
     pub fn get_program(&self, id: i64) -> Result<Option<Program>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id, name, blocks FROM programs WHERE id = ?1")?;
+        let mut stmt = conn.prepare("SELECT id, name, blocks, route FROM programs WHERE id = ?1")?;
         let mut rows = stmt.query([id])?;
         rows.next()?.map(program_from_row).transpose()
     }
 
     /// Inserts when `id` is `None`, otherwise replaces the stored program.
+    /// Programs of kind route go through `save_route_program`.
     pub fn save_program(&self, program: &Program) -> Result<i64> {
+        if program.is_route() {
+            bail!("route programs are saved with save_route_program");
+        }
         program.validate(&DeviceLimits::default())?;
         let blocks = serde_json::to_string(&program.blocks)?;
         let conn = self.conn();
@@ -727,41 +950,118 @@ impl Db {
             }
             Some(id) => {
                 let n = conn.execute(
-                    "UPDATE programs SET name = ?2, blocks = ?3 WHERE id = ?1",
+                    "UPDATE programs SET name = ?2, blocks = ?3 WHERE id = ?1 AND route IS NULL",
                     params![id, program.name, blocks],
                 )?;
                 if n == 0 {
-                    bail!("program {id} not found");
+                    // Either unknown or a route, which must never get blocks.
+                    bail!("program {id} not found or a route");
                 }
                 Ok(id)
             }
         }
     }
 
+    /// Inserts a route program (`id` is `None`, `track` required) or updates one. An update
+    /// without `track` keeps the stored geometry.
+    pub fn save_route_program(&self, id: Option<i64>, name: &str, info: &RouteInfo, track: Option<&Route>) -> Result<i64> {
+        let program = Program { id, name: name.to_string(), blocks: vec![], route: Some(*info) };
+        program.validate(&DeviceLimits::default())?;
+        let route = serde_json::to_string(info)?;
+        let track = track.map(serde_json::to_string).transpose()?;
+        let conn = self.conn();
+        match id {
+            None => {
+                let Some(track) = track else { bail!("a new route needs a track") };
+                conn.execute(
+                    "INSERT INTO programs (name, blocks, route, track) VALUES (?1, '[]', ?2, ?3)",
+                    params![name, route, track],
+                )?;
+                Ok(conn.last_insert_rowid())
+            }
+            Some(id) => {
+                let is_route: Option<bool> = conn
+                    .query_row("SELECT route IS NOT NULL FROM programs WHERE id = ?1", [id], |r| r.get(0))
+                    .optional()?;
+                match is_route {
+                    None => bail!("program {id} not found"),
+                    Some(false) => bail!("program {id} is not a route"),
+                    Some(true) => {}
+                }
+                conn.execute(
+                    "UPDATE programs SET name = ?2, route = ?3, track = COALESCE(?4, track) WHERE id = ?1",
+                    params![id, name, route, track],
+                )?;
+                Ok(id)
+            }
+        }
+    }
+
+    /// The geometry of a route program; `None` for other programs and unknown ids.
+    pub fn get_route_track(&self, id: i64) -> Result<Option<Route>> {
+        let track: Option<Option<String>> = self
+            .conn()
+            .query_row("SELECT track FROM programs WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        track.flatten().map(|t| Ok(serde_json::from_str(&t)?)).transpose()
+    }
+
+    /// `Route::outline` of every route program by id. One with invalid data is left out.
+    pub fn route_outlines(&self, max: usize) -> Result<BTreeMap<i64, Vec<f32>>> {
+        let tracks = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare("SELECT id, track FROM programs WHERE track IS NOT NULL")?;
+            stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut out = BTreeMap::new();
+        for (id, track) in tracks {
+            match serde_json::from_str::<Route>(&track) {
+                Ok(route) => {
+                    out.insert(id, route.outline(max));
+                }
+                Err(e) => tracing::warn!("skipping stored track {id} with invalid data: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The rides keep their snapshot. They lose the reference: SQLite hands out the id of the
+    /// newest program again, and a new program must not inherit these rides.
     pub fn delete_program(&self, id: i64) -> Result<()> {
-        self.conn().execute("DELETE FROM programs WHERE id = ?1", [id])?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE rides SET program_id = NULL WHERE program_id = ?1", [id])?;
+        tx.execute("DELETE FROM programs WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
     /// The program (as JSON) and the person's weight and flat power are stored as a
     /// snapshot so later edits don't alter old rides. Returns the ride id and exactly the
-    /// snapshot that was stored.
+    /// snapshot that was stored. A route ride also keeps the route's heights every
+    /// `ROUTE_PROFILE_STEP_M` (`route_profile`) instead of its geometry.
     pub fn start_ride(
         &self,
         person_id: i64,
         program: Option<&Program>,
         started_at: i64,
+        route_profile: Option<&[f32]>,
     ) -> Result<(i64, ElevationParams)> {
         if let Some(p) = program {
             p.validate(&DeviceLimits::default())?;
         }
         let json = program.map(serde_json::to_string).transpose()?;
         let name = program.map(|p| p.name.as_str());
+        let profile = route_profile
+            .map(|ele| serde_json::to_string(&RouteProfile { step_m: ROUTE_PROFILE_STEP_M, ele: ele.to_vec() }))
+            .transpose()?;
         let row = self
             .conn()
             .query_row(
-                "INSERT INTO rides (person_id, program_name, program_json, started_at, weight_kg,                  flat_watts) SELECT id, ?2, ?3, ?4, weight_kg, flat_watts FROM persons WHERE id = ?1                  RETURNING id, weight_kg, flat_watts",
-                params![person_id, name, json, started_at],
+                "INSERT INTO rides (person_id, program_name, program_json, started_at, weight_kg, \
+                 flat_watts, route_profile, program_id) SELECT id, ?2, ?3, ?4, weight_kg, flat_watts, ?5, ?6 \
+                 FROM persons WHERE id = ?1 RETURNING id, weight_kg, flat_watts",
+                params![person_id, name, json, started_at, profile, program.and_then(|p| p.id)],
                 |r| Ok((r.get(0)?, ElevationParams { weight_kg: r.get(1)?, flat_watts: r.get(2)? })),
             )
             .optional()?;
@@ -772,8 +1072,8 @@ impl Db {
         let s = &sample.status;
         self.conn().execute(
             "INSERT INTO samples (ride_id, ride_secs, pulse, rpm, speed_x10, distance, \
-             status_target_watts, energy, elapsed_secs, actual_watts, target_watts, unix_ms, strap_pulse) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             status_target_watts, energy, elapsed_secs, actual_watts, target_watts, unix_ms, strap_pulse, \
+             route_m, gear) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 ride_id,
                 sample.ride_secs,
@@ -787,7 +1087,9 @@ impl Db {
                 s.actual_watts,
                 sample.target_watts,
                 sample.at_unix_ms,
-                sample.strap_pulse
+                sample.strap_pulse,
+                sample.route_m,
+                sample.gear
             ],
         )?;
         Ok(())
@@ -800,8 +1102,8 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO samples (ride_id, ride_secs, pulse, rpm, speed_x10, distance, \
-                 status_target_watts, energy, elapsed_secs, actual_watts, target_watts, unix_ms, strap_pulse) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 status_target_watts, energy, elapsed_secs, actual_watts, target_watts, unix_ms, strap_pulse, \
+                 route_m, gear) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for sample in samples {
                 let s = &sample.status;
@@ -818,7 +1120,9 @@ impl Db {
                     s.actual_watts,
                     sample.target_watts,
                     sample.at_unix_ms,
-                    sample.strap_pulse
+                    sample.strap_pulse,
+                    sample.route_m,
+                    sample.gear
                 ])?;
             }
         }
@@ -883,22 +1187,27 @@ impl Db {
     /// Stores the summary. The elevation gain is computed here from the stored samples
     /// with the ride's snapshot; `summary.weight_kg` and `flat_watts` are ignored (they may
     /// be placeholders) and the snapshot is never overwritten. `summary.elevation_gain_m`
-    /// is only used if the samples cannot be read.
+    /// is only used if the samples cannot be read, and always on a route ride: there it is
+    /// the route's climbing up to the reached position.
     pub fn finish_ride(&self, ride_id: i64, summary: &RideSummary) -> Result<()> {
         let conn = self.conn();
-        let Some(params) = conn
-            .query_row("SELECT weight_kg, flat_watts FROM rides WHERE id = ?1", [ride_id], |r| {
-                Ok(ElevationParams { weight_kg: r.get(0)?, flat_watts: r.get(1)? })
+        let Some((params, route)) = conn
+            .query_row("SELECT weight_kg, flat_watts, route_profile IS NOT NULL FROM rides WHERE id = ?1", [ride_id], |r| {
+                Ok((ElevationParams { weight_kg: r.get(0)?, flat_watts: r.get(1)? }, r.get::<_, bool>(2)?))
             })
             .optional()?
         else {
             bail!("ride {ride_id} not found");
         };
-        // The summary matters more than the gain: keep it even if the samples are unreadable.
-        let gain = stored_gain(&conn, ride_id, &params).unwrap_or_else(|e| {
-            tracing::warn!(ride_id, "elevation gain not computed: {e}");
+        let gain = if route {
             summary.elevation_gain_m
-        });
+        } else {
+            // The summary matters more than the gain: keep it even if the samples are unreadable.
+            stored_gain(&conn, ride_id, &params).unwrap_or_else(|e| {
+                tracing::warn!(ride_id, "elevation gain not computed: {e}");
+                summary.elevation_gain_m
+            })
+        };
         conn.execute(
             "UPDATE rides SET finished = 1, ride_secs = ?2, avg_watts = ?3, max_watts = ?4, \
              avg_pulse = ?5, max_pulse = ?6, distance_m = ?7, energy_kj = ?8, ended_at = ?9, \
@@ -936,17 +1245,18 @@ impl Db {
         let conn = self.conn();
         let found = conn
             .query_row(
-                &format!("SELECT {RIDE_COLUMNS}, program_json FROM rides WHERE id = ?1"),
+                &format!("SELECT {RIDE_COLUMNS}, program_json, route_profile FROM rides WHERE id = ?1"),
                 [id],
-                |r| Ok((ride_from_row(r)?, r.get::<_, Option<String>>(18)?)),
+                |r| Ok((ride_from_row(r)?, r.get::<_, Option<String>>(19)?, r.get::<_, Option<String>>(20)?)),
             )
             .optional()?;
-        let Some((summary, json)) = found else {
+        let Some((summary, json, profile)) = found else {
             return Ok(None);
         };
-        let program_segments = json.and_then(|j| match serde_json::from_str::<Program>(&j) {
+        let profile = RouteProfile::parse(id, profile);
+        let snapshot = json.and_then(|j| match serde_json::from_str::<Program>(&j) {
             Ok(p) => match p.validate(&DeviceLimits::default()) {
-                Ok(()) => Some(p.expand()),
+                Ok(()) => Some(p),
                 Err(e) => {
                     tracing::warn!("ride {id} has an unusable program snapshot: {e}");
                     None
@@ -961,26 +1271,61 @@ impl Db {
         let recoveries = recoveries_of(&conn, id)?;
         let params = summary.elevation_params();
         // `samples_of` returns them in ride time order, so the heights align with them.
-        let watts = samples.iter().map(|s| f64::from(s.status.actual_watts));
-        let elevation_m = heights(&params, watts).0.into_iter().map(|h| h as f32).collect();
-        let elevation_preview = program_segments.as_deref().map(|s| preview(&params, s));
-        Ok(Some(RideDetail { summary, program_segments, samples, recoveries, elevation_m, elevation_preview }))
+        let Some(profile) = profile else {
+            let program_segments = snapshot.map(|p| p.expand());
+            let watts = samples.iter().map(|s| f64::from(s.status.actual_watts));
+            let elevation_m = heights(&params, watts).0.into_iter().map(|h| h as f32).collect();
+            let elevation_preview = program_segments.as_deref().map(|s| preview(&params, s));
+            return Ok(Some(RideDetail {
+                summary,
+                program_segments,
+                samples,
+                recoveries,
+                elevation_m,
+                elevation_preview,
+                route: None,
+            }));
+        };
+        // On a route the heights are the route's at each sample's position.
+        let mut pos = 0.0;
+        let elevation_m = samples
+            .iter()
+            .map(|s| {
+                pos = s.route_m.unwrap_or(pos);
+                profile.height_at(pos) as f32
+            })
+            .collect();
+        let length_m = snapshot
+            .and_then(|p| p.route)
+            .map_or((profile.ele.len() - 1) as f64 * profile.step_m, |r| r.stats.length_m);
+        let route = RideRoute { length_m, reached_m: reached_m(&samples), step_m: profile.step_m, ele: profile.ele };
+        Ok(Some(RideDetail {
+            summary,
+            program_segments: None,
+            samples,
+            recoveries,
+            elevation_m,
+            elevation_preview: None,
+            route: Some(route),
+        }))
     }
 
     /// Rides without an end (e.g. after a crash) get a summary computed from their samples
-    /// and end at the last sample's time; rides without samples are removed.
+    /// and end at the last sample's time; rides without samples are removed. On a route the
+    /// gain is the climbing of its profile up to the reached position.
     pub fn close_unfinished(&self) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let rides: Vec<(i64, i64, ElevationParams)> = {
-            let mut stmt =
-                tx.prepare("SELECT id, started_at, weight_kg, flat_watts FROM rides WHERE finished = 0")?;
+        let rides: Vec<(i64, i64, ElevationParams, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, started_at, weight_kg, flat_watts, route_profile FROM rides WHERE finished = 0",
+            )?;
             stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, ElevationParams { weight_kg: r.get(2)?, flat_watts: r.get(3)? }))
+                Ok((r.get(0)?, r.get(1)?, ElevationParams { weight_kg: r.get(2)?, flat_watts: r.get(3)? }, r.get(4)?))
             })?
             .collect::<rusqlite::Result<_>>()?
         };
-        for (id, started_at, elevation) in rides {
+        for (id, started_at, elevation, profile) in rides {
             let samples = samples_of(&tx, id)?;
             let Some(last) = samples.last() else {
                 tx.execute("DELETE FROM recoveries WHERE ride_id = ?1", [id])?;
@@ -990,7 +1335,13 @@ impl Db {
             let ended_at = last
                 .at_unix_ms
                 .map_or(started_at + i64::from(last.ride_secs), |ms| ms / 1000);
-            let stats = summarize(&samples, &elevation);
+            let mut stats = summarize(&samples, &elevation);
+            if let Some(profile) = RouteProfile::parse(id, profile) {
+                let reached = reached_m(&samples);
+                stats.elevation_gain_m = profile.gain_until(reached);
+                // On a route the distance is the reached position, not summed speeds.
+                stats.distance_m = reached;
+            }
             tx.execute(
                 "UPDATE rides SET finished = 1, ride_secs = ?2, avg_watts = ?3, max_watts = ?4, \
                  avg_pulse = ?5, max_pulse = ?6, distance_m = ?7, energy_kj = ?8, ended_at = ?9, \
@@ -1036,6 +1387,7 @@ mod tests {
                     end_watts: 150,
                 }],
             }],
+            route: None,
         }
     }
 
@@ -1043,8 +1395,8 @@ mod tests {
     fn add_samples_matches_add_sample() {
         let db = open_in_memory().unwrap();
         let bob = db.add_person("Bob").unwrap();
-        let (one, _) = db.start_ride(bob, None, 1_000).unwrap();
-        let (batch, _) = db.start_ride(bob, None, 2_000).unwrap();
+        let (one, _) = db.start_ride(bob, None, 1_000, None).unwrap();
+        let (batch, _) = db.start_ride(bob, None, 2_000, None).unwrap();
         let samples: Vec<Sample> = (1..=5)
             .map(|i| Sample { at_unix_ms: Some(1_000 * i64::from(i)), strap_pulse: Some(100 + i as u16), ..sample(i, 90, 100 + i as u16) })
             .collect();
@@ -1070,6 +1422,8 @@ mod tests {
                 recovery: false,
             },
             target_watts: watts,
+            route_m: None,
+            gear: None,
             at_unix_ms: None,
             strap_pulse: None,
         }
@@ -1080,7 +1434,7 @@ mod tests {
     }
 
     fn ride_with_samples(db: &Db, person: i64, n: u32) -> i64 {
-        let id = db.start_ride(person, None, 1000).unwrap().0;
+        let id = db.start_ride(person, None, 1000, None).unwrap().0;
         for secs in 1..=n {
             db.add_sample(id, &sample(secs, 100, 90)).unwrap();
         }
@@ -1115,7 +1469,7 @@ mod tests {
     fn close_unfinished_removes_recoveries_of_empty_rides() {
         let db = open_in_memory().unwrap();
         let person = db.add_person("Alice").unwrap();
-        let r = db.start_ride(person, None, 100).unwrap().0;
+        let r = db.start_ride(person, None, 100, None).unwrap().0;
         db.add_recovery(r, &recovery(0)).unwrap();
         db.close_unfinished().unwrap();
         assert!(db.get_ride(r).unwrap().is_none());
@@ -1204,11 +1558,146 @@ mod tests {
     }
 
     #[test]
+    fn renamed_program_keeps_its_rides() {
+        let db = open_in_memory().unwrap();
+        let p = db.add_person("Ich").unwrap();
+        let id = db.save_program(&program()).unwrap();
+        let mut prog = db.get_program(id).unwrap().unwrap();
+        let r = db.start_ride(p, Some(&prog), 1000, None).unwrap().0;
+        prog.name = "Umbenannt".into();
+        db.save_program(&prog).unwrap();
+        let s = db.get_ride(r).unwrap().unwrap().summary;
+        assert_eq!((s.program_id, s.program_name.as_deref()), (Some(id), Some("Umbenannt")));
+        assert_eq!(db.list_rides(p).unwrap()[0].program_name.as_deref(), Some("Umbenannt"));
+    }
+
+    #[test]
+    fn deleted_program_leaves_rides_with_snapshot_name_and_no_reference() {
+        let db = open_in_memory().unwrap();
+        let p = db.add_person("Ich").unwrap();
+        let id = db.save_program(&program()).unwrap();
+        let prog = db.get_program(id).unwrap().unwrap();
+        let r = db.start_ride(p, Some(&prog), 1000, None).unwrap().0;
+        db.delete_program(id).unwrap();
+        // The next program may get the freed id; it must not inherit the ride.
+        assert_eq!(db.save_program(&program()).unwrap(), id);
+        let s = db.get_ride(r).unwrap().unwrap().summary;
+        assert_eq!((s.program_id, s.program_name), (None, Some(prog.name)));
+    }
+
+    fn function_test(started_at_ms: i64, aborted: bool) -> NewFunctionTest {
+        use crate::functest_report::{Check, Outcome};
+        NewFunctionTest {
+            started_at_ms,
+            device_id: Some("AX1S".into()),
+            firmware: None,
+            app_version: "1.9.0".into(),
+            report: Report {
+                summary: format!("Test {started_at_ms}"),
+                aborted,
+                checks: vec![Check {
+                    group: "Gruppe".into(),
+                    label: "Prüfung".into(),
+                    outcome: Outcome::Passed,
+                    detail: "ok".into(),
+                }],
+            },
+            log: format!("log {started_at_ms}\n"),
+        }
+    }
+
+    #[test]
+    fn migrates_v8_to_v9() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in [SCHEMA_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4, MIGRATE_V5, MIGRATE_V6, MIGRATE_V7, MIGRATE_V8] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch("INSERT INTO persons (id, name) VALUES (1, 'Bob'); PRAGMA user_version = 8;").unwrap();
+        }
+        let db = open(&path).unwrap();
+        assert_eq!(db.stats().unwrap().schema_version, 9);
+        assert_eq!(db.stats().unwrap().persons, 1);
+        assert!(db.list_function_tests().unwrap().is_empty());
+        db.add_function_test(&function_test(1, false)).unwrap();
+        assert_eq!(db.list_function_tests().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn function_test_roundtrip() {
+        let db = open_in_memory().unwrap();
+        let a = db.add_function_test(&function_test(1000, false)).unwrap();
+        let b = db.add_function_test(&function_test(2000, true)).unwrap();
+        let list = db.list_function_tests().unwrap();
+        assert_eq!(list.iter().map(|t| t.id).collect::<Vec<_>>(), vec![b, a]);
+        assert!(list[0].aborted && !list[1].aborted);
+        assert_eq!(list[0].summary, "Test 2000");
+        let new = function_test(1000, false);
+        let detail = db.get_function_test(a).unwrap().unwrap();
+        assert_eq!(detail.report, new.report);
+        assert_eq!(detail.summary.device_id.as_deref(), Some("AX1S"));
+        assert_eq!(detail.summary.firmware, None);
+        assert_eq!(detail.summary.app_version, "1.9.0");
+        let (summary, log) = db.function_test_log(a).unwrap().unwrap();
+        assert_eq!((summary.id, log.as_str()), (a, "log 1000\n"));
+        assert!(db.get_function_test(999).unwrap().is_none());
+        assert!(db.function_test_log(999).unwrap().is_none());
+        assert!(db.delete_function_test(a).unwrap());
+        assert!(!db.delete_function_test(a).unwrap());
+        assert_eq!(db.list_function_tests().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn restore_lifts_v8_backup_to_v9() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("b.db");
+        {
+            let conn = Connection::open(&backup).unwrap();
+            for sql in [SCHEMA_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4, MIGRATE_V5, MIGRATE_V6, MIGRATE_V7, MIGRATE_V8] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 8;").unwrap();
+        }
+        let db = open_in_memory().unwrap();
+        db.add_function_test(&function_test(1, false)).unwrap();
+        let info = db.restore_from(&backup).unwrap();
+        assert_eq!(info.schema_version, SCHEMA_VERSION);
+        assert_eq!(db.stats().unwrap().schema_version, 9);
+        assert!(db.list_function_tests().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v7_to_v8_matching_rides_by_program_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in [SCHEMA_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4, MIGRATE_V5, MIGRATE_V6, MIGRATE_V7] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO programs (id, name, blocks) VALUES (100, 'Berg', '[]');
+                 INSERT INTO persons (id, name) VALUES (1, 'Bob');
+                 INSERT INTO rides (id, person_id, program_name, started_at, finished) VALUES (1, 1, 'Berg', 10, 1);
+                 INSERT INTO rides (id, person_id, program_name, started_at, finished) VALUES (2, 1, 'Gelöscht', 20, 1);
+                 INSERT INTO rides (id, person_id, program_name, started_at, finished) VALUES (3, 1, NULL, 30, 1);
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
+        let db = open(&path).unwrap();
+        let ids: Vec<Option<i64>> = [1, 2, 3].iter().map(|r| db.get_ride(*r).unwrap().unwrap().summary.program_id).collect();
+        assert_eq!(ids, [Some(100), None, None]);
+    }
+
+    #[test]
     fn ride_with_samples_roundtrip() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
         let prog = program();
-        let r = db.start_ride(p, Some(&prog), 1000).unwrap().0;
+        let r = db.start_ride(p, Some(&prog), 1000, None).unwrap().0;
         for i in 1..=3 {
             db.add_sample(r, &sample(i, 120, 100)).unwrap();
         }
@@ -1231,8 +1720,8 @@ mod tests {
     fn free_ride_has_no_segments_and_list_is_newest_first() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
-        let a = db.start_ride(p, None, 10).unwrap().0;
-        let b = db.start_ride(p, None, 20).unwrap().0;
+        let a = db.start_ride(p, None, 10, None).unwrap().0;
+        let b = db.start_ride(p, None, 20, None).unwrap().0;
         assert!(db.get_ride(a).unwrap().unwrap().program_segments.is_none());
         let ids: Vec<i64> = db.list_rides(p).unwrap().iter().map(|r| r.id).collect();
         assert_eq!(ids, vec![b, a]);
@@ -1244,7 +1733,7 @@ mod tests {
         let path = dir.path().join("k.db");
         let db = open(&path).unwrap();
         let p = db.add_person("Ich").unwrap();
-        let r = db.start_ride(p, None, 5).unwrap().0;
+        let r = db.start_ride(p, None, 5, None).unwrap().0;
         for i in 1..=5 {
             db.add_sample(r, &sample(i, 100, 200)).unwrap();
         }
@@ -1301,7 +1790,7 @@ mod tests {
     fn rpm_summary_stored_by_finish_and_close_unfinished() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
-        let r = db.start_ride(p, None, 10).unwrap().0;
+        let r = db.start_ride(p, None, 10, None).unwrap().0;
         db.add_sample(r, &sample_rpm(1, 70)).unwrap();
         let mut s = db.get_ride(r).unwrap().unwrap().summary;
         assert_eq!((s.avg_rpm, s.max_rpm), (None, None));
@@ -1311,11 +1800,11 @@ mod tests {
         let got = db.list_rides(p).unwrap();
         assert_eq!((got[0].avg_rpm, got[0].max_rpm), (Some(70), Some(75)));
 
-        let a = db.start_ride(p, None, 20).unwrap().0;
+        let a = db.start_ride(p, None, 20, None).unwrap().0;
         for (i, rpm) in [0, 60, 91].into_iter().enumerate() {
             db.add_sample(a, &sample_rpm(i as u32 + 1, rpm)).unwrap();
         }
-        let b = db.start_ride(p, None, 30).unwrap().0;
+        let b = db.start_ride(p, None, 30, None).unwrap().0;
         db.add_sample(b, &sample_rpm(1, 0)).unwrap();
         db.close_unfinished().unwrap();
         let a = db.get_ride(a).unwrap().unwrap().summary;
@@ -1436,7 +1925,7 @@ mod tests {
         let p = db.add_person("Ich").unwrap();
         let pid = db.save_program(&program()).unwrap();
         let original = db.get_program(pid).unwrap().unwrap();
-        let r = db.start_ride(p, Some(&original), 1).unwrap().0;
+        let r = db.start_ride(p, Some(&original), 1, None).unwrap().0;
         let mut edited = original.clone();
         edited.name = "Anders".into();
         edited.blocks[0].repeat = 5;
@@ -1472,7 +1961,7 @@ mod tests {
     fn duplicate_sample_second_rejected() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
-        let r = db.start_ride(p, None, 1).unwrap().0;
+        let r = db.start_ride(p, None, 1, None).unwrap().0;
         db.add_sample(r, &sample(1, 100, 100)).unwrap();
         assert!(db.add_sample(r, &sample(1, 100, 100)).is_err());
     }
@@ -1480,7 +1969,7 @@ mod tests {
     #[test]
     fn foreign_keys_enforced() {
         let db = open_in_memory().unwrap();
-        assert!(db.start_ride(42, None, 1).is_err());
+        assert!(db.start_ride(42, None, 1, None).is_err());
         assert!(db.add_sample(42, &sample(1, 100, 100)).is_err());
     }
 
@@ -1488,7 +1977,7 @@ mod tests {
     fn corrupt_snapshot_and_program_degrade() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
-        let r = db.start_ride(p, Some(&program()), 1).unwrap().0;
+        let r = db.start_ride(p, Some(&program()), 1, None).unwrap().0;
         db.add_sample(r, &sample(1, 100, 100)).unwrap();
         let good = db.save_program(&program()).unwrap();
         let bad = db.save_program(&program()).unwrap();
@@ -1511,8 +2000,8 @@ mod tests {
         let mut bomb = program();
         bomb.blocks[0].repeat = 1000;
         assert!(db.save_program(&bomb).is_err());
-        assert!(db.start_ride(p, Some(&bomb), 1).is_err());
-        let r = db.start_ride(p, Some(&program()), 1).unwrap().0;
+        assert!(db.start_ride(p, Some(&bomb), 1, None).is_err());
+        let r = db.start_ride(p, Some(&program()), 1, None).unwrap().0;
         let json = serde_json::to_string(&bomb).unwrap();
         db.conn()
             .execute("UPDATE rides SET program_json = ?1", [json])
@@ -1532,13 +2021,13 @@ mod tests {
     fn close_unfinished_handles_empty_and_leaves_finished_alone() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
-        let done = db.start_ride(p, None, 1).unwrap().0;
+        let done = db.start_ride(p, None, 1, None).unwrap().0;
         db.add_sample(done, &sample(1, 100, 100)).unwrap();
         let mut s = db.get_ride(done).unwrap().unwrap().summary;
         s.ride_secs = 99;
         s.avg_watts = 77;
         db.finish_ride(done, &s).unwrap();
-        let empty = db.start_ride(p, None, 2).unwrap().0;
+        let empty = db.start_ride(p, None, 2, None).unwrap().0;
         db.close_unfinished().unwrap();
         let d = db.get_ride(done).unwrap().unwrap().summary;
         assert_eq!((d.ride_secs, d.avg_watts), (99, 77));
@@ -1550,7 +2039,7 @@ mod tests {
     fn ended_at_set_by_finish_and_close_unfinished() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
-        let r = db.start_ride(p, None, 1000).unwrap().0;
+        let r = db.start_ride(p, None, 1000, None).unwrap().0;
         db.add_sample(r, &sample(1, 0, 100)).unwrap();
         let mut s = db.get_ride(r).unwrap().unwrap().summary;
         assert_eq!(s.ended_at, None);
@@ -1559,10 +2048,10 @@ mod tests {
         assert_eq!(db.get_ride(r).unwrap().unwrap().summary.ended_at, Some(1100));
 
         // Unfinished: the last sample's wall clock, else start + ride time.
-        let a = db.start_ride(p, None, 2000).unwrap().0;
+        let a = db.start_ride(p, None, 2000, None).unwrap().0;
         db.add_sample(a, &Sample { at_unix_ms: Some(2_004_400), ..sample(4, 0, 100) }).unwrap();
         db.add_sample(a, &Sample { at_unix_ms: Some(2_005_600), ..sample(5, 0, 100) }).unwrap();
-        let b = db.start_ride(p, None, 3000).unwrap().0;
+        let b = db.start_ride(p, None, 3000, None).unwrap().0;
         db.add_sample(b, &sample(7, 0, 100)).unwrap();
         db.close_unfinished().unwrap();
         assert_eq!(db.get_ride(a).unwrap().unwrap().summary.ended_at, Some(2005));
@@ -1573,7 +2062,7 @@ mod tests {
     fn sample_wall_clock_roundtrip() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
-        let r = db.start_ride(p, None, 1).unwrap().0;
+        let r = db.start_ride(p, None, 1, None).unwrap().0;
         let s = Sample { at_unix_ms: Some(1_761_400_000_123), ..sample(1, 0, 100) };
         db.add_sample(r, &s).unwrap();
         db.add_sample(r, &sample(2, 0, 100)).unwrap();
@@ -1585,7 +2074,7 @@ mod tests {
     fn delete_ride_and_set_started() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Ich").unwrap();
-        let r = db.start_ride(p, None, 1).unwrap().0;
+        let r = db.start_ride(p, None, 1, None).unwrap().0;
         db.set_ride_started(r, 42).unwrap();
         assert_eq!(db.get_ride(r).unwrap().unwrap().summary.started_at, 42);
         db.delete_ride(r).unwrap();
@@ -1646,7 +2135,7 @@ mod tests {
     fn ride_snapshot_and_gain_are_stored() {
         let db = open_in_memory().unwrap();
         let p = person_with_weight(&db, 85.0);
-        let r = db.start_ride(p, None, 1000).unwrap().0;
+        let r = db.start_ride(p, None, 1000, None).unwrap().0;
         for secs in 1..=240 {
             db.add_sample(r, &sample(secs, 100, 170)).unwrap();
         }
@@ -1673,7 +2162,7 @@ mod tests {
     fn finish_ride_keeps_summary_when_samples_are_unreadable() {
         let db = open_in_memory().unwrap();
         let p = db.add_person("Bob").unwrap();
-        let r = db.start_ride(p, None, 1000).unwrap().0;
+        let r = db.start_ride(p, None, 1000, None).unwrap().0;
         db.conn().execute_batch("DROP TABLE samples").unwrap();
         let s = RideSummary { avg_watts: 120, elevation_gain_m: 3.5, ..db.list_rides(p).unwrap()[0].clone() };
         db.finish_ride(r, &s).unwrap();
@@ -1686,7 +2175,7 @@ mod tests {
     fn profile_change_keeps_old_ride_elevation() {
         let db = open_in_memory().unwrap();
         let p = person_with_weight(&db, 85.0);
-        let r = db.start_ride(p, None, 1000).unwrap().0;
+        let r = db.start_ride(p, None, 1000, None).unwrap().0;
         for secs in 1..=120 {
             db.add_sample(r, &sample(secs, 100, 170)).unwrap();
         }
@@ -1699,7 +2188,7 @@ mod tests {
         assert_eq!(after.elevation_m, before.elevation_m);
         assert_eq!((after.summary.weight_kg, after.summary.flat_watts), (85.0, 70));
         // New rides take the new profile.
-        let next = db.start_ride(p, None, 2000).unwrap().0;
+        let next = db.start_ride(p, None, 2000, None).unwrap().0;
         let s = db.get_ride(next).unwrap().unwrap().summary;
         assert_eq!((s.weight_kg, s.flat_watts), (60.0, 50));
     }
@@ -1708,7 +2197,7 @@ mod tests {
     fn close_unfinished_uses_the_ride_snapshot() {
         let db = open_in_memory().unwrap();
         let p = person_with_weight(&db, 85.0);
-        let r = db.start_ride(p, None, 1000).unwrap().0;
+        let r = db.start_ride(p, None, 1000, None).unwrap().0;
         for secs in 1..=240 {
             db.add_sample(r, &sample(secs, 100, 170)).unwrap();
         }
@@ -1727,7 +2216,7 @@ mod tests {
         let p = person_with_weight(&db, 77.5);
         let u = PersonUpdate { flat_watts: Some(55), ..PersonUpdate::default() };
         assert!(db.update_person(p, &u).unwrap());
-        let (id, params) = db.start_ride(p, None, 1).unwrap();
+        let (id, params) = db.start_ride(p, None, 1, None).unwrap();
         assert_eq!(params, ElevationParams { weight_kg: 77.5, flat_watts: 55 });
         let stored: (f64, u16) = db
             .conn()
@@ -1826,13 +2315,197 @@ mod tests {
         }
         let db = open(&path).unwrap();
         let version: i64 = db.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(db.list_persons().unwrap()[0].strap_id, None);
         let d = db.get_ride(1).unwrap().unwrap();
         assert_eq!(d.samples[0].strap_pulse, None);
         assert_eq!(d.samples[0].status.pulse, 90);
         assert_eq!(d.recoveries[0].source, RecoverySource::Cockpit);
         assert!(db.list_straps().unwrap().is_empty());
+    }
+
+    fn route_info() -> crate::program::RouteInfo {
+        crate::program::RouteInfo {
+            difficulty_pct: 50,
+            curve_max_deg: 70,
+            stats: crate::route::RouteStats { length_m: 1000.0, gain_m: 10.0, max_ele_m: 110.0, min_ele_m: 100.0 },
+            dropped_points: 0,
+        }
+    }
+
+    fn test_route(climb: f64) -> crate::route::Route {
+        let pts: Vec<[f64; 3]> = (0..=100).map(|i| [f64::from(i) * 10.0, 0.0, 100.0 + f64::from(i) * climb]).collect();
+        crate::route::from_local(&pts).unwrap().0
+    }
+
+    #[test]
+    fn migrates_v6_to_v7_keeping_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in [SCHEMA_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4, MIGRATE_V5, MIGRATE_V6] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO programs (name, blocks) VALUES ('Alt', '[{\"repeat\":1,\"steps\":[{\"name\":\"S\",\"duration_secs\":60,\"start_watts\":100,\"end_watts\":100}]}]');
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+        }
+        let db = open(&path).unwrap();
+        let version: i64 = db.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let programs = db.list_programs().unwrap();
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].name, "Alt");
+        assert_eq!(programs[0].route, None);
+        assert_eq!(programs[0].total_secs(), 60);
+        assert_eq!(db.get_route_track(programs[0].id.unwrap()).unwrap(), None);
+    }
+
+    #[test]
+    fn route_program_roundtrip() {
+        let db = open_in_memory().unwrap();
+        let track = test_route(0.1);
+        let id = db.save_route_program(None, "Berg", &route_info(), Some(&track)).unwrap();
+        let listed = db.list_programs().unwrap().into_iter().find(|p| p.id == Some(id)).unwrap();
+        assert_eq!(listed.route, Some(route_info()));
+        assert!(listed.blocks.is_empty());
+        assert_eq!(db.get_route_track(id).unwrap(), Some(track.clone()));
+        // Update without a track keeps the geometry.
+        let info = crate::program::RouteInfo { difficulty_pct: 80, ..route_info() };
+        db.save_route_program(Some(id), "Berg 2", &info, None).unwrap();
+        let p = db.get_program(id).unwrap().unwrap();
+        assert_eq!((p.name.as_str(), p.route), ("Berg 2", Some(info)));
+        assert_eq!(db.get_route_track(id).unwrap(), Some(track));
+        // A new track replaces it.
+        let steeper = test_route(0.5);
+        db.save_route_program(Some(id), "Berg 2", &info, Some(&steeper)).unwrap();
+        assert_eq!(db.get_route_track(id).unwrap(), Some(steeper));
+        // Guards.
+        assert!(db.save_route_program(Some(999), "X", &info, None).is_err());
+        assert!(db.save_route_program(None, "X", &info, None).is_err());
+        let watt = db.save_program(&program()).unwrap();
+        assert!(db.save_route_program(Some(watt), "X", &info, None).is_err());
+        assert_eq!(db.get_route_track(watt).unwrap(), None);
+        let as_route = Program { id: None, name: "R".into(), blocks: vec![], route: Some(info) };
+        assert!(db.save_program(&as_route).is_err());
+        // A watt program cannot overwrite a route either.
+        let overwrite = Program { id: Some(id), ..program() };
+        assert!(db.save_program(&overwrite).is_err());
+        assert_eq!(db.get_program(id).unwrap().unwrap().route, Some(info));
+        assert!(db.get_program(id).unwrap().unwrap().blocks.is_empty());
+    }
+
+    /// A route program on `test_route(climb)` and a ride on it with the 50 m profile stored.
+    fn route_ride(db: &Db, climb: f64) -> (i64, crate::route::Route, Vec<f32>) {
+        let track = test_route(climb);
+        let info = crate::program::RouteInfo { stats: track.stats(), ..route_info() };
+        let id = db.save_route_program(None, "Berg", &info, Some(&track)).unwrap();
+        let program = db.get_program(id).unwrap().unwrap();
+        let profile = track.profile(ROUTE_PROFILE_STEP_M);
+        let p = db.add_person("Bob").unwrap();
+        let r = db.start_ride(p, Some(&program), 1000, Some(&profile)).unwrap().0;
+        (r, track, profile)
+    }
+
+    fn route_sample(secs: u32, route_m: f64, gear: u8) -> Sample {
+        Sample { route_m: Some(route_m), gear: Some(gear), ..sample(secs, 0, 150) }
+    }
+
+    /// Linear interpolation in a profile with points every `ROUTE_PROFILE_STEP_M`.
+    fn interpolated(profile: &[f32], at_m: f64) -> f64 {
+        let x = at_m / ROUTE_PROFILE_STEP_M;
+        let i = x.floor() as usize;
+        let (a, b) = (f64::from(profile[i]), f64::from(profile[i + 1]));
+        a + (b - a) * (x - i as f64)
+    }
+
+    #[test]
+    fn route_ride_detail_has_profile_reached_and_heights() {
+        let db = open_in_memory().unwrap();
+        let (r, track, profile) = route_ride(&db, 0.1);
+        let samples = [route_sample(1, 0.0, 10), route_sample(2, 120.0, 11), route_sample(3, 260.0, 11)];
+        db.add_samples(r, &samples[..1]).unwrap();
+        db.add_sample(r, &samples[1]).unwrap();
+        db.add_sample(r, &samples[2]).unwrap();
+        let d = db.get_ride(r).unwrap().unwrap();
+        assert_eq!(d.samples, samples);
+        let route = d.route.expect("route");
+        assert_eq!(route.step_m, 50.0);
+        assert_eq!(route.ele, profile);
+        assert_eq!(route.length_m, track.length_m());
+        assert_eq!(route.reached_m, 260.0);
+        assert_eq!(d.elevation_m.len(), 3);
+        for (h, at) in d.elevation_m.iter().zip([0.0, 120.0, 260.0]) {
+            assert!((f64::from(*h) - interpolated(&profile, at)).abs() < 1e-3, "{h} at {at}");
+        }
+        // A route has no segments and no modelled preview.
+        assert_eq!(d.program_segments, None);
+        assert_eq!(d.elevation_preview, None);
+        // Other rides have no route.
+        let p = db.add_person("Alice").unwrap();
+        let free = db.start_ride(p, None, 2000, None).unwrap().0;
+        assert_eq!(db.get_ride(free).unwrap().unwrap().route, None);
+    }
+
+    #[test]
+    fn finish_route_ride_keeps_live_gain() {
+        let db = open_in_memory().unwrap();
+        let (r, _, _) = route_ride(&db, 0.1);
+        for i in 1..=3 {
+            db.add_sample(r, &route_sample(i, f64::from(i) * 8.0, 10)).unwrap();
+        }
+        let s = RideSummary { ride_secs: 3, elevation_gain_m: 7.5, finished: true, ..db.get_ride(r).unwrap().unwrap().summary };
+        db.finish_ride(r, &s).unwrap();
+        // Not the power model (which would give about 1 m at 150 W).
+        assert_eq!(db.get_ride(r).unwrap().unwrap().summary.elevation_gain_m, 7.5);
+    }
+
+    #[test]
+    fn close_unfinished_route_ride_uses_profile_gain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        let db = open(&path).unwrap();
+        let (r, _, profile) = route_ride(&db, 0.1);
+        // Out of order on purpose: the reached position is the largest, not the last.
+        for (secs, at) in [(1, 0.0), (2, 140.0), (3, 260.0), (4, 255.0)] {
+            db.add_sample(r, &route_sample(secs, at, 10)).unwrap();
+        }
+        drop(db);
+        let db = open(&path).unwrap();
+        let s = db.get_ride(r).unwrap().unwrap().summary;
+        assert!(s.finished);
+        // The test route climbs steadily, so the gain is the height difference.
+        let expected = interpolated(&profile, 260.0) - f64::from(profile[0]);
+        assert!(expected > 2.0, "{expected}");
+        assert!((s.elevation_gain_m - expected).abs() < 1e-3, "{} vs {expected}", s.elevation_gain_m);
+        assert_eq!(s.distance_m, 260.0);
+    }
+
+    #[test]
+    fn restore_accepts_v6_and_v7_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let v6 = dir.path().join("v6.db");
+        {
+            let conn = Connection::open(&v6).unwrap();
+            for sql in [SCHEMA_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4, MIGRATE_V5, MIGRATE_V6] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch("INSERT INTO persons (name) VALUES ('Bob'); PRAGMA user_version = 6;").unwrap();
+        }
+        let v7 = dir.path().join("v7.db");
+        let source = open_in_memory().unwrap();
+        let id = source.save_route_program(None, "Berg", &route_info(), Some(&test_route(0.1))).unwrap();
+        source.backup_to(&v7).unwrap();
+        let target = open(&dir.path().join("t.db")).unwrap();
+        let info = target.restore_from(&v6).unwrap();
+        assert_eq!((info.schema_version, info.persons), (SCHEMA_VERSION, 1));
+        let info = target.restore_from(&v7).unwrap();
+        assert_eq!(info.schema_version, SCHEMA_VERSION);
+        assert_eq!(target.get_program(id).unwrap().unwrap().route, Some(route_info()));
+        assert!(target.get_route_track(id).unwrap().is_some());
     }
 
     fn strap_sample(secs: u32, cockpit: u16, strap: Option<u16>) -> Sample {
@@ -1843,7 +2516,7 @@ mod tests {
     fn stores_strap_pulse_and_source() {
         let db = open_in_memory().unwrap();
         let person = db.add_person("Bob").unwrap();
-        let ride = db.start_ride(person, None, 1000).unwrap().0;
+        let ride = db.start_ride(person, None, 1000, None).unwrap().0;
         db.add_sample(ride, &strap_sample(1, 0, Some(90))).unwrap();
         let strap = Recovery { source: RecoverySource::Strap, ..recovery(1) };
         db.add_recovery(ride, &strap).unwrap();
@@ -1886,7 +2559,7 @@ mod tests {
         let bob = db.add_person("Bob").unwrap();
         assert!(db.update_person(bob, &PersonUpdate { strap_id: Some(Some(strap)), ..Default::default() }).unwrap());
         assert_eq!(db.list_persons().unwrap()[0].strap_id, Some(strap));
-        let ride = db.start_ride(bob, None, 1000).unwrap().0;
+        let ride = db.start_ride(bob, None, 1000, None).unwrap().0;
         db.add_sample(ride, &strap_sample(1, 0, Some(90))).unwrap();
         assert!(db.delete_strap(strap).unwrap());
         assert_eq!(db.list_persons().unwrap()[0].strap_id, None);
@@ -1915,10 +2588,10 @@ mod tests {
         let db = open_in_memory().unwrap();
         let p = person_with_weight(&db, 85.0);
         let four = db.list_programs().unwrap().into_iter().find(|p| p.name == "4 × 4").unwrap();
-        let r = db.start_ride(p, Some(&four), 1).unwrap().0;
+        let r = db.start_ride(p, Some(&four), 1, None).unwrap().0;
         let pv = db.get_ride(r).unwrap().unwrap().elevation_preview.expect("preview");
         assert!((120.0..=122.0).contains(&pv.gain_m), "gain {}", pv.gain_m);
-        let free = db.start_ride(p, None, 2).unwrap().0;
+        let free = db.start_ride(p, None, 2, None).unwrap().0;
         assert!(db.get_ride(free).unwrap().unwrap().elevation_preview.is_none());
     }
 
@@ -1985,7 +2658,7 @@ mod tests {
         // Both steps ran: cadence is backfilled from the v1 samples (rpm 80).
         assert_eq!((ride.summary.avg_rpm, ride.summary.max_rpm), (Some(80), Some(80)));
         // The new columns work.
-        let r = db.start_ride(1, None, 600).unwrap().0;
+        let r = db.start_ride(1, None, 600, None).unwrap().0;
         db.add_sample(r, &Sample { at_unix_ms: Some(601_000), ..sample(1, 0, 100) }).unwrap();
         drop(db);
         let db = open(&path).unwrap();

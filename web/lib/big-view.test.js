@@ -58,5 +58,5 @@ test('pausedHint names the way to resume that the view offers', () => {
   assert.equal(pausedHint(false, false), 'Pausiert – „Weiter“ zum Fortsetzen');
   assert.equal(pausedHint(false, true), 'Pausiert – „Weiter“ zum Fortsetzen');
   assert.equal(pausedHint(true, true), 'Pausiert – Taste RECHTS zum Fortsetzen');
-  assert.equal(pausedHint(true, false), 'Pausiert – auf den Verlauf tippen, dann „Weiter“');
+  assert.equal(pausedHint(true, false), 'Pausiert – ins Cockpit wechseln, dann „Weiter“');
 });

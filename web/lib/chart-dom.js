@@ -1,7 +1,7 @@
 // DOM parts shared by the charts: SVG helper, grid lines with labels and the scrub crosshair.
 
 import { el } from './dom.js';
-import { gridSteps, cadenceSteps, scrubTime, tooltipLeft, isHorizontalDrag, isTap } from './chart.js';
+import { gridSteps, cadenceSteps, scrubTime, tooltipLeft, isHorizontalDrag, isTap, labelsThatFit } from './chart.js';
 import { duration } from './format.js';
 import { saveLines } from './lines.js';
 import { gradeText } from './recovery.js';
@@ -16,6 +16,27 @@ export function svgEl(tag, attrs = {}) {
 }
 
 /**
+ * Hides the axis labels in `layer` that would overlap on a short chart (phones) and checks again whenever
+ * the layer changes size. `set(steps, max, top)` hands over the labels just drawn (one span per step).
+ */
+function labelFitter(layer) {
+  let drawn = { steps: [], max: 0, top: false };
+  function fit() {
+    const spans = [...layer.children];
+    if (!spans.length) return;
+    // The highest label is always shown, so it can be measured; +2 for the margin to the line.
+    const labelPx = spans[spans.length - 1].offsetHeight + 2;
+    const shown = labelsThatFit(drawn.steps, drawn.max, layer.clientHeight, labelPx, drawn.top);
+    spans.forEach((span, i) => { span.hidden = !shown[i]; });
+  }
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(fit).observe(layer);
+  return (steps, max, top) => {
+    drawn = { steps, max, top };
+    fit();
+  };
+}
+
+/**
  * Horizontal grid for a chart drawn in a `width` x `height` viewBox. Put `lines` (an SVG group) first in the
  * chart svg and `labels` (an HTML layer) next to the svg inside `.chart-body`. `update(max)` redraws for a new
  * y maximum. Without `labels: true` the lines are drawn lighter and no labels appear (small previews).
@@ -23,6 +44,7 @@ export function svgEl(tag, attrs = {}) {
 export function chartGrid(width, height, { labels = true } = {}) {
   const lines = svgEl('g', { class: labels ? 'grid' : 'grid grid-light' });
   const layer = el('div', { class: 'grid-labels', 'aria-hidden': 'true' });
+  const fitLabels = labelFitter(layer);
   let drawn = 0;
   function update(max) {
     if (max === drawn) return;
@@ -41,6 +63,7 @@ export function chartGrid(width, height, { labels = true } = {}) {
       span.style.bottom = `${(v / max) * 100}%`;
       return span;
     }));
+    fitLabels(steps, max, steps.length > 0 && steps[steps.length - 1] >= max * 0.9);
   }
   return { lines, labels: layer, update };
 }
@@ -51,6 +74,7 @@ export function chartGrid(width, height, { labels = true } = {}) {
  */
 export function cadenceAxis() {
   const layer = el('div', { class: 'cad-labels', 'aria-hidden': 'true' });
+  const fitLabels = labelFitter(layer);
   let drawn = 0;
   function update(max) {
     if (max === drawn) return;
@@ -63,6 +87,7 @@ export function cadenceAxis() {
       span.style.bottom = `${(v / max) * 100}%`;
       return span;
     }));
+    fitLabels(steps, max, steps.length > 0 && steps[steps.length - 1] >= max * 0.9);
   }
   return { labels: layer, update };
 }

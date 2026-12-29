@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mmss, kmh, km, dateTime, duration, energy, energyLine, cockpitText, cockpitNote, rpmPair, rpmValue } from './format.js';
+import { mmss, kmh, km, dateTime, duration, energy, energyLine, cockpitText, cockpitNote, rpmPair, rpmValue, shorten } from './format.js';
 
 test('rpmPair shows average and maximum, or a dash without pedalling', () => {
   assert.equal(rpmPair({ avg_rpm: 78, max_rpm: 92 }), '78 / 92');
@@ -60,4 +60,11 @@ test('energy texts', () => {
   assert.equal(cockpitText(198), 'Cockpit ≈ 792 kJ');
   assert.equal(energyLine(0), '0 kJ · 0 kcal');
   assert.equal(cockpitNote(198), '(Cockpit ≈ 792 kJ)');
+});
+
+test('shorten keeps short text and cuts long text with an ellipsis', () => {
+  assert.equal(shorten('Stufe 170 W', 22), 'Stufe 170 W');
+  assert.equal(shorten('Schwelle 4 × 8 min – Intervall 4', 16), 'Schwelle 4 × 8…');
+  assert.equal(shorten('abcdef', 6), 'abcdef');
+  assert.equal(shorten(null, 5), '');
 });

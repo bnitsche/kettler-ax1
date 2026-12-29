@@ -13,11 +13,10 @@ export function durationText(ms) {
   return days === 1 ? '1 Tag' : `${days} Tage`;
 }
 
-/** File size with German decimals: "0 B", "812 kB", "2,4 MB". */
-export function bytesText(n) {
-  if (n < 1000) return `${n} B`;
-  if (n < 1_000_000) return `${Math.round(n / 1000)} kB`;
-  return `${(n / 1_000_000).toFixed(1).replace('.', ',')} MB`;
+/** Database file and write-ahead log, both in MB: "0,6 / 4,1 MB". */
+export function dbSizeText(dataBytes, walBytes) {
+  const mb = (n) => (n / 1_000_000).toFixed(1).replace('.', ',');
+  return `${mb(dataBytes)} / ${mb(walBytes)} MB`;
 }
 
 const PREFIX = { sent: '→ ', received: '← ', discarded: '· ', key: '⌨ ' };

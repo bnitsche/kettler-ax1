@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::protocol::DeviceLimits;
+use crate::route::RouteStats;
 
 const MAX_REPEAT: u16 = 50;
 const MAX_STEP_SECS: u32 = 7200;
@@ -14,6 +15,20 @@ pub struct Program {
     pub id: Option<i64>,
     pub name: String,
     pub blocks: Vec<Block>,
+    /// Set for programs of kind route; those have no blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteInfo>,
+}
+
+/// Settings and summary of a route program. The geometry is stored apart (`get_route_track`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RouteInfo {
+    /// Share of the real gradient the rider feels, in steps of 10.
+    pub difficulty_pct: u8,
+    /// Curves sharper than this limit the speed; 0 = off.
+    pub curve_max_deg: u16,
+    pub stats: RouteStats,
+    pub dropped_points: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,13 +81,37 @@ pub enum ProgramError {
     TooLong,
     #[error("Programm hat zu viele Abschnitte (höchstens {MAX_SEGMENTS})")]
     TooManySegments,
+    #[error("Schwierigkeit muss zwischen 0 und 100 % in 10er-Schritten liegen")]
+    BadDifficulty,
+    #[error("Kurvenbremse muss aus sein oder zwischen 20° und 160° in 10er-Schritten liegen")]
+    BadCurves,
+    #[error("Eine Strecke hat keine Blöcke")]
+    RouteWithBlocks,
 }
 
 impl Program {
+    pub fn is_route(&self) -> bool {
+        self.route.is_some()
+    }
+
     /// `expand` and `total_secs` assume a program that passed `validate`.
     pub fn validate(&self, limits: &DeviceLimits) -> Result<(), ProgramError> {
         if self.name.trim().is_empty() {
             return Err(ProgramError::MissingName);
+        }
+        if let Some(route) = &self.route {
+            if !self.blocks.is_empty() {
+                return Err(ProgramError::RouteWithBlocks);
+            }
+            if route.difficulty_pct > 100 || route.difficulty_pct % 10 != 0 {
+                return Err(ProgramError::BadDifficulty);
+            }
+            if route.curve_max_deg != 0
+                && !((20..=160).contains(&route.curve_max_deg) && route.curve_max_deg % 10 == 0)
+            {
+                return Err(ProgramError::BadCurves);
+            }
+            return Ok(());
         }
         if self.blocks.is_empty() {
             return Err(ProgramError::NoBlocks);
@@ -121,6 +160,7 @@ impl Program {
 
     /// Assumes a validated program.
     pub fn expand(&self) -> Vec<FlatSegment> {
+        // A route has no blocks, so this is empty for it.
         let mut out = Vec::new();
         let mut t = 0u32;
         for block in &self.blocks {
@@ -170,7 +210,7 @@ pub fn templates() -> Vec<Program> {
         step(&format!("Stufe {watts} W"), secs, watts, watts)
     }
     fn program(name: &str, blocks: Vec<Block>) -> Program {
-        Program { id: None, name: name.into(), blocks }
+        Program { id: None, name: name.into(), blocks, route: None }
     }
     vec![
         program(
@@ -265,6 +305,7 @@ pub(crate) mod fixtures {
                     }],
                 },
             ],
+            route: None,
         }
     }
 }
@@ -361,6 +402,7 @@ mod tests {
                     end_watts: end,
                 }],
             }],
+            route: None,
         }
     }
 
@@ -388,6 +430,7 @@ mod tests {
                 repeat: 50,
                 steps: vec![step; 10],
             }],
+            route: None,
         };
         assert_eq!(p.validate(&l), Err(ProgramError::TooLong));
         assert!(single(3, 7200, 100, 100).validate(&l).is_ok());
@@ -405,6 +448,7 @@ mod tests {
             id: None,
             name: "P".into(),
             blocks: vec![Block { repeat: 50, steps: (0..steps).map(step).collect() }],
+            route: None,
         };
         assert!(program(10).validate(&l).is_ok());
         assert_eq!(program(10).expand().len(), 500);
@@ -413,6 +457,36 @@ mod tests {
             ProgramError::TooManySegments.to_string(),
             "Programm hat zu viele Abschnitte (höchstens 500)"
         );
+    }
+
+    fn route_program(difficulty_pct: u8, curve_max_deg: u16) -> Program {
+        let stats = RouteStats { length_m: 1000.0, gain_m: 10.0, max_ele_m: 110.0, min_ele_m: 100.0 };
+        Program {
+            id: None,
+            name: "Strecke".into(),
+            blocks: vec![],
+            route: Some(RouteInfo { difficulty_pct, curve_max_deg, stats, dropped_points: 0 }),
+        }
+    }
+
+    #[test]
+    fn route_program_validates_settings() {
+        let l = DeviceLimits::default();
+        assert_eq!(route_program(105, 0).validate(&l), Err(ProgramError::BadDifficulty));
+        assert_eq!(route_program(55, 0).validate(&l), Err(ProgramError::BadDifficulty));
+        assert_eq!(route_program(50, 15).validate(&l), Err(ProgramError::BadCurves));
+        assert_eq!(route_program(50, 170).validate(&l), Err(ProgramError::BadCurves));
+        assert_eq!(route_program(50, 75).validate(&l), Err(ProgramError::BadCurves));
+        let mut p = route_program(50, 70);
+        p.blocks = intervals().blocks;
+        assert_eq!(p.validate(&l), Err(ProgramError::RouteWithBlocks));
+        assert_eq!(route_program(100, 70).validate(&l), Ok(()));
+        assert_eq!(route_program(0, 0).validate(&l), Ok(()));
+        let p = route_program(100, 70);
+        assert!(p.is_route());
+        assert!(p.expand().is_empty());
+        assert_eq!(p.total_secs(), 0);
+        assert!(!intervals().is_route());
     }
 
     #[test]

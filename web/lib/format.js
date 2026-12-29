@@ -8,6 +8,12 @@ export function mmss(secs) {
   return `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
 }
 
+/** `text` cut to at most `max` characters, with an ellipsis where it was cut ("Schwelle 4 × 8 min" → "Schwelle 4 × 8…"). */
+export function shorten(text, max) {
+  const t = String(text ?? '');
+  return t.length <= max ? t : `${t.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
+}
+
 /** One decimal with a decimal comma. */
 export function decimal1(value) {
   return (Math.round((value || 0) * 10) / 10).toFixed(1).replace('.', ',');

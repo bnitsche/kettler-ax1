@@ -4,4 +4,6 @@
 __pycache__/
 .playwright-mcp/
 tools/screenshots/node_modules/
-tools/screenshots/demo/
+tools/screenshots/demo*/
+tools/screenshots/stress-out/
+docs/images/tour/

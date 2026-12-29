@@ -1,12 +1,15 @@
 //! Training session state machine: pure, no I/O. Turns device statuses and user
 //! commands into power commands and per-second samples.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::drive::Drive;
 use crate::program::{FlatSegment, target_at};
 use crate::protocol::{DeviceLimits, Status};
+use crate::route::Route;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Input {
@@ -21,7 +24,12 @@ pub enum Input {
     Tick {
         at: Duration,
     },
+    /// Watt programs and free rides only; ignored on a route.
     Adjust(i16),
+    /// Route only: gears up (positive) or down; the next status applies it.
+    Shift(i8),
+    /// Route only: new difficulty in percent for this ride.
+    Difficulty(u8),
     /// The server measures recovery with a chest strap: while `on`, the ride stays paused
     /// (pedalling, `Resume` and the automatic end do nothing). An active ride pauses.
     Hold {
@@ -48,12 +56,18 @@ pub struct Sample {
     pub at_unix_ms: Option<i64>,
     /// The chest strap's pulse in that second, if one counted; set by the ride manager.
     pub strap_pulse: Option<u16>,
+    /// Route only: virtual position in m.
+    pub route_m: Option<f64>,
+    /// Route only: gear, 1-based.
+    pub gear: Option<u8>,
 }
 
 impl Sample {
     /// The strap's pulse if above 0, else the cockpit's if above 0.
     pub fn effective_pulse(&self) -> Option<u16> {
-        self.strap_pulse.filter(|&p| p > 0).or((self.status.pulse > 0).then_some(self.status.pulse))
+        self.strap_pulse
+            .filter(|&p| p > 0)
+            .or((self.status.pulse > 0).then_some(self.status.pulse))
     }
 }
 
@@ -83,6 +97,62 @@ pub struct SessionView {
     pub last: Option<Status>,
     pub distance_m: f64,
     pub energy_kj: f64,
+    pub route: Option<RouteView>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RouteSettings {
+    pub difficulty_pct: u8,
+    pub curve_max_deg: u16,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct RouteView {
+    pub length_m: f64,
+    pub pos_m: f64,
+    pub speed_kmh: f64,
+    /// 1-based.
+    pub gear: u8,
+    pub gear_count: u8,
+    pub front: u8,
+    pub rear: u8,
+    pub difficulty_pct: u8,
+    pub curve_max_deg: u16,
+    /// The route's real grade at `pos_m`, not scaled by the difficulty.
+    pub grade_pct: f64,
+    pub height_m: f64,
+    /// Climbing of the route up to `pos_m`.
+    pub gain_m: f64,
+}
+
+/// A ride along a route: power comes from the virtual bike instead of a program.
+struct RouteRide {
+    route: Arc<Route>,
+    drive: Drive,
+    curve_max_deg: u16,
+    /// Clamped power from the last drive step.
+    watts: u16,
+}
+
+impl RouteRide {
+    fn view(&self) -> RouteView {
+        let d = &self.drive;
+        let gear = d.gears()[d.gear];
+        RouteView {
+            length_m: self.route.length_m(),
+            pos_m: d.pos_m,
+            speed_kmh: d.v_ms * 3.6,
+            gear: d.gear as u8 + 1,
+            gear_count: d.gears().len() as u8,
+            front: gear.front,
+            rear: gear.rear,
+            difficulty_pct: d.difficulty_pct,
+            curve_max_deg: self.curve_max_deg,
+            grade_pct: self.route.grade_at(d.pos_m) * 100.0,
+            height_m: self.route.height_at(d.pos_m),
+            gain_m: self.route.gain_until(d.pos_m),
+        }
+    }
 }
 
 pub struct Session {
@@ -113,6 +183,7 @@ pub struct Session {
     /// time while the mismatch persists.
     retry_since: Option<Duration>,
     held: bool,
+    route: Option<RouteRide>,
 }
 
 /// Last power value sent to the device and whether `ST` has confirmed it.
@@ -126,12 +197,17 @@ struct Link {
 
 const FREE_RIDE_WATTS: i32 = 50;
 const MAX_STEP: Duration = Duration::from_secs(2);
-/// Zero rpm this long in `Active` pauses automatically.
+/// Zero rpm this long in `Active` pauses automatically (on a route only once the
+/// virtual bike is below `STOPPED_KMH` as well).
 const AUTO_PAUSE_AFTER: Duration = Duration::from_secs(3);
-/// No status at all this long in `Active` counts as a stop (the device reports about once a second).
+const STOPPED_KMH: f64 = 1.0;
+/// No status at all this long in `Active` counts as a stop (the device reports twice a second).
 const SILENCE_AFTER: Duration = Duration::from_secs(5);
-/// Statuses without confirmation tolerated before resending, and again before accepting.
-const CONFIRM_STATUSES: u8 = 3;
+/// Statuses without confirmation tolerated before resending, and again before accepting
+/// (about 3 s at two statuses a second).
+const CONFIRM_STATUSES: u8 = 6;
+/// On a route: statuses in a row with a differing device target before resending.
+const ROUTE_RESEND_AFTER: u8 = 2;
 const RETRY_AFTER: Duration = Duration::from_secs(15);
 /// A ride left in `AutoPaused`, or in `Waiting` since its start, this long is considered over.
 const AUTO_FINISH_AFTER: Duration = Duration::from_secs(600);
@@ -160,12 +236,32 @@ impl Session {
             link: None,
             retry_since: None,
             held: false,
+            route: None,
         };
         if let Some((segment, watts)) = s.program_target() {
             s.segment = segment;
             s.desired = watts;
             s.target_watts = watts;
         }
+        s
+    }
+
+    /// A ride along `route` with virtual gears; starts at the minimum load.
+    pub fn with_route(
+        route: Arc<Route>,
+        settings: RouteSettings,
+        rider_kg: f64,
+        limits: DeviceLimits,
+    ) -> Self {
+        let mut s = Self::new(None, limits);
+        s.route = Some(RouteRide {
+            route,
+            drive: Drive::new(rider_kg, settings.difficulty_pct),
+            curve_max_deg: settings.curve_max_deg,
+            watts: limits.min,
+        });
+        s.desired = limits.min;
+        s.target_watts = limits.min;
         s
     }
 
@@ -188,7 +284,19 @@ impl Session {
                 self.connected = false;
                 None
             }
-            Input::Adjust(delta) if self.phase == Phase::Active => {
+            Input::Shift(delta) => {
+                if let Some(r) = self.route.as_mut() {
+                    r.drive.shift(delta);
+                }
+                None
+            }
+            Input::Difficulty(pct) => {
+                if let Some(r) = self.route.as_mut() {
+                    r.drive.set_difficulty(pct);
+                }
+                None
+            }
+            Input::Adjust(delta) if self.phase == Phase::Active && self.route.is_none() => {
                 let watts = i32::from(self.target_watts) + i32::from(delta);
                 self.override_watts = Some(self.limits.clamp(watts));
                 self.overridden = true;
@@ -196,17 +304,21 @@ impl Session {
             }
             Input::Hold { on, at } => {
                 self.held = on;
-                (on && self.phase == Phase::Active).then(|| self.auto_pause(at))
+                (on && self.phase == Phase::Active).then(|| self.halt_pause(at))
             }
             Input::Pause if matches!(self.phase, Phase::Active | Phase::AutoPaused) => {
                 self.phase = Phase::Paused;
                 self.auto_paused_since = None;
+                self.halt();
                 Some(self.send(self.limits.min))
             }
             Input::Resume if self.phase == Phase::Paused && !self.held => {
                 self.phase = Phase::Active;
                 self.zero_rpm_since = None;
                 self.heard_at = None;
+                if let Some(status) = self.last {
+                    self.route_step(status, 0.0);
+                }
                 Some(self.send_target())
             }
             Input::Stop => Some(self.finish()),
@@ -254,6 +366,7 @@ impl Session {
             last: self.last,
             distance_m: self.distance_m,
             energy_kj: self.energy_kj,
+            route: self.route.as_ref().map(RouteRide::view),
         }
     }
 
@@ -265,9 +378,16 @@ impl Session {
         self.phase == Phase::Finished
     }
 
+    /// The effective target last decided on and sent (override or program); differs
+    /// from `view().target_watts` only after the device's value was accepted.
+    pub fn desired_watts(&self) -> u16 {
+        self.desired
+    }
+
     /// The device has confirmed the minimum load as the last value sent.
     pub fn min_confirmed(&self) -> bool {
-        self.link.is_some_and(|l| l.confirmed && l.watts == self.limits.min)
+        self.link
+            .is_some_and(|l| l.confirmed && l.watts == self.limits.min)
     }
 
     /// After the end only the minimum load is kept up: confirmed, resent, and resent
@@ -275,7 +395,7 @@ impl Session {
     fn on_finished(&mut self, input: Input) -> Output {
         let send_power = match input {
             Input::Status { status, at } => {
-                self.last = Some(status);
+                self.last = Some(self.shown(status));
                 self.last_at = Some(at);
                 if status.recovery {
                     return Output::default();
@@ -306,7 +426,7 @@ impl Session {
             Phase::Waiting if at >= AUTO_FINISH_AFTER => Some(self.finish()),
             Phase::Active => {
                 let heard = *self.heard_at.get_or_insert(at);
-                (at.saturating_sub(heard) > SILENCE_AFTER).then(|| self.auto_pause(at))
+                (at.saturating_sub(heard) > SILENCE_AFTER).then(|| self.halt_pause(at))
             }
             Phase::AutoPaused if !self.held && self.auto_finish_due(at) => Some(self.finish()),
             _ => None,
@@ -323,8 +443,23 @@ impl Session {
         self.send(self.limits.min)
     }
 
+    /// An automatic pause not caused by the virtual bike stopping: it continues from
+    /// standstill.
+    fn halt_pause(&mut self, at: Duration) -> u16 {
+        self.halt();
+        self.auto_pause(at)
+    }
+
+    /// Stops the virtual bike, so a route continues from standstill after a pause.
+    fn halt(&mut self) {
+        if let Some(r) = self.route.as_mut() {
+            r.drive.v_ms = 0.0;
+            self.last = self.last.map(|s| self.shown(s));
+        }
+    }
+
     fn on_status(&mut self, status: Status, at: Duration) -> Output {
-        self.last = Some(status);
+        self.last = Some(self.shown(status));
         self.heard_at = Some(at);
         // The last status time is tracked in every phase, so no `dt` jump after a pause.
         let prev_at = self.last_at.replace(at);
@@ -337,6 +472,7 @@ impl Session {
                 self.phase = Phase::AutoPaused;
                 self.auto_paused_since = Some(at);
                 self.zero_rpm_since = None;
+                self.halt();
             }
             return out;
         }
@@ -345,6 +481,7 @@ impl Session {
             Phase::Waiting => {
                 if status.rpm > 0 && !self.held {
                     self.phase = Phase::Active;
+                    self.route_step(status, 0.0);
                     out.send_power = self.update_target(true);
                 } else if at >= AUTO_FINISH_AFTER {
                     out.send_power = Some(self.finish());
@@ -365,6 +502,7 @@ impl Session {
                     self.phase = Phase::Active;
                     self.zero_rpm_since = None;
                     self.auto_paused_since = None;
+                    self.route_step(status, 0.0);
                     out.send_power = Some(self.send_target());
                 } else if self.auto_finish_due(at) {
                     out.send_power = Some(self.finish());
@@ -372,6 +510,9 @@ impl Session {
                 return out;
             }
             Phase::Active | Phase::Finished => {}
+        }
+        if self.route.is_some() {
+            return self.on_route_status(status, at, prev_at);
         }
 
         out.send_power = self.check_link(status, at);
@@ -413,9 +554,111 @@ impl Session {
                 target_watts: self.target_watts,
                 at_unix_ms: None,
                 strap_pulse: None,
+                route_m: None,
+                gear: None,
             });
         }
         out
+    }
+
+    /// A status in `Active` on a route: the virtual bike sets the power. The device's
+    /// target is overwritten rather than taken as an override, and the ride pauses
+    /// only once the bike has stopped too.
+    fn on_route_status(
+        &mut self,
+        status: Status,
+        at: Duration,
+        prev_at: Option<Duration>,
+    ) -> Output {
+        let mut out = Output {
+            send_power: self.route_link(status.target_watts),
+            sample: None,
+        };
+        let rolling = self
+            .route
+            .as_ref()
+            .is_some_and(|r| r.drive.v_ms * 3.6 >= STOPPED_KMH);
+        if status.rpm == 0 && !rolling {
+            let since = *self.zero_rpm_since.get_or_insert(at);
+            if at.saturating_sub(since) >= AUTO_PAUSE_AFTER {
+                out.send_power = Some(self.auto_pause(at));
+                return out;
+            }
+        } else {
+            self.zero_rpm_since = None;
+        }
+
+        let dt = prev_at
+            .map_or(Duration::ZERO, |p| at.saturating_sub(p).min(MAX_STEP))
+            .as_secs_f64();
+        self.active_secs += dt;
+        self.route_step(status, dt);
+        let Some(r) = self.route.as_ref() else {
+            return out;
+        };
+        let (pos_m, gear, finished) = (r.drive.pos_m, r.drive.gear, r.drive.finished(&r.route));
+        self.distance_m = pos_m;
+        self.energy_kj += f64::from(status.actual_watts) * dt / 1000.0;
+        let new_second = self.active_secs >= f64::from(self.ride_secs) + 1.0;
+        if new_second {
+            self.ride_secs += 1;
+        }
+
+        if self.effective() != self.desired {
+            out.send_power = Some(self.send_target());
+        }
+        if new_second {
+            out.sample = Some(Sample {
+                ride_secs: self.ride_secs,
+                status: self.shown(status),
+                target_watts: self.target_watts,
+                at_unix_ms: None,
+                strap_pulse: None,
+                route_m: Some(pos_m),
+                gear: Some(gear as u8 + 1),
+            });
+        }
+        if finished {
+            out.send_power = Some(self.finish());
+        }
+        out
+    }
+
+    /// Advances the virtual bike by `dt` s and keeps its clamped power as the target
+    /// to send; the shown status gets the virtual speed. No-op without a route.
+    fn route_step(&mut self, status: Status, dt: f64) {
+        let Some(r) = self.route.as_mut() else { return };
+        let watts = r.drive.step(&r.route, status.rpm, dt);
+        r.watts = self.limits.clamp(watts.round() as i32);
+        self.last = Some(self.shown(status));
+    }
+
+    /// `status` with the virtual speed on a route, else unchanged.
+    fn shown(&self, status: Status) -> Status {
+        match &self.route {
+            Some(r) => Status {
+                speed_x10: (r.drive.v_ms * 36.0).round() as u16,
+                ..status
+            },
+            None => status,
+        }
+    }
+
+    /// On a route the device's target only needs to match what was sent: after
+    /// `ROUTE_RESEND_AFTER` differing statuses in a row it is sent again.
+    fn route_link(&mut self, device: u16) -> Option<u16> {
+        let link = self.link.as_mut()?;
+        if device == link.watts {
+            link.confirmed = true;
+            link.unconfirmed = 0;
+            return None;
+        }
+        link.unconfirmed += 1;
+        if link.unconfirmed < ROUTE_RESEND_AFTER {
+            return None;
+        }
+        let watts = link.watts;
+        Some(self.send(watts))
     }
 
     /// Follows the program at `ride_secs`: clears the override on a segment change and
@@ -434,6 +677,9 @@ impl Session {
 
     /// Clamped program target and segment index at `ride_secs`; `None` past the end.
     fn program_target(&self) -> Option<(Option<usize>, u16)> {
+        if let Some(r) = &self.route {
+            return Some((None, r.watts));
+        }
         match self.segments.as_deref() {
             None => Some((None, self.limits.clamp(FREE_RIDE_WATTS))),
             Some(segs) => target_at(segs, self.ride_secs)
@@ -467,6 +713,7 @@ impl Session {
 
     fn finish(&mut self) -> u16 {
         self.phase = Phase::Finished;
+        self.halt();
         self.send(self.limits.min)
     }
 
@@ -475,7 +722,11 @@ impl Session {
     fn retry_due(&mut self, device: u16, at: Duration) -> Option<u16> {
         let since = self.retry_since?;
         let active = self.phase == Phase::Active;
-        let settled = if active { self.target_watts == self.desired } else { device == self.limits.min };
+        let settled = if active {
+            self.target_watts == self.desired
+        } else {
+            device == self.limits.min
+        };
         if settled {
             self.retry_since = None;
             return None;
@@ -483,7 +734,11 @@ impl Session {
         if at.saturating_sub(since) < RETRY_AFTER {
             return None;
         }
-        Some(if active { self.send_target() } else { self.send(self.limits.min) })
+        Some(if active {
+            self.send_target()
+        } else {
+            self.send(self.limits.min)
+        })
     }
 
     /// Compares the device's target with what we sent: confirms, resends once, then
@@ -535,6 +790,8 @@ impl Session {
 mod tests {
     use super::*;
     use crate::program::fixtures::intervals;
+    use crate::route::Route;
+    use std::sync::Arc;
 
     fn st(rpm: u16, target: u16, actual: u16) -> Status {
         Status {
@@ -785,24 +1042,24 @@ mod tests {
         assert_eq!(s.view().target_watts, 80);
         // 60 + 40 * 338 / 600 = 82.53 → 83 → 85
         assert_eq!(s.handle(status(338, 80, 80, 60)).send_power, Some(85));
-        for at in 339..=341 {
+        for at in 339..=344 {
             assert_eq!(s.handle(status(at, 80, 80, 60)).send_power, None);
         }
-        assert_eq!(s.handle(status(342, 80, 80, 60)).send_power, Some(85));
-        for at in 343..=345 {
+        assert_eq!(s.handle(status(345, 80, 80, 60)).send_power, Some(85));
+        for at in 346..=351 {
             assert_eq!(s.handle(status(at, 80, 80, 60)).send_power, None);
             assert_eq!(s.view().target_watts, 85);
         }
-        // The 4th status after the resend: the device's value is accepted.
-        assert_eq!(s.handle(status(346, 80, 80, 60)).send_power, None);
+        // The 7th status after the resend: the device's value is accepted.
+        assert_eq!(s.handle(status(352, 80, 80, 60)).send_power, None);
         assert_eq!(s.view().target_watts, 80);
-        for at in 347..=360 {
+        for at in 353..=366 {
             assert_eq!(s.handle(status(at, 80, 80, 60)).send_power, None, "at {at}");
         }
         let v = s.view();
         assert_eq!(v.target_watts, 80);
         assert!(!v.overridden);
-        for at in 361..=412 {
+        for at in 367..=412 {
             s.handle(status(at, 80, 80, 60));
         }
         // The ramp goes on: 87.53 → 88 → 90.
@@ -816,19 +1073,19 @@ mod tests {
         start(&mut s);
         ride(&mut s, 1..=337);
         assert_eq!(s.handle(status(338, 80, 80, 60)).send_power, Some(85));
-        for at in 339..=345 {
+        for at in 339..=351 {
             s.handle(status(at, 80, 80, 60));
         }
-        // Accepted at 346, retried 15 s later.
-        assert_eq!(s.handle(status(346, 80, 80, 60)).send_power, None);
-        for at in 347..=360 {
+        // Accepted at 352, retried 15 s later.
+        assert_eq!(s.handle(status(352, 80, 80, 60)).send_power, None);
+        for at in 353..=366 {
             assert_eq!(s.handle(status(at, 80, 80, 60)).send_power, None, "at {at}");
         }
-        assert_eq!(s.handle(status(361, 80, 80, 60)).send_power, Some(85));
+        assert_eq!(s.handle(status(367, 80, 80, 60)).send_power, Some(85));
         assert_eq!(s.view().target_watts, 85);
-        // Same cycle again: resend at 365, accept at 369, retry at 384.
-        for at in 362..=383 {
-            let expected = if at == 365 { Some(85) } else { None };
+        // Same cycle again: resend at 374, accept at 381, retry at 396.
+        for at in 368..=395 {
+            let expected = if at == 374 { Some(85) } else { None };
             assert_eq!(
                 s.handle(status(at, 80, 80, 60)).send_power,
                 expected,
@@ -836,9 +1093,9 @@ mod tests {
             );
         }
         assert_eq!(s.view().target_watts, 80);
-        assert_eq!(s.handle(status(384, 80, 80, 60)).send_power, Some(85));
+        assert_eq!(s.handle(status(396, 80, 80, 60)).send_power, Some(85));
         // The device takes it: no more retries.
-        for at in 385..=412 {
+        for at in 397..=412 {
             assert_eq!(s.handle(status(at, 85, 85, 60)).send_power, None, "at {at}");
         }
         assert_eq!(s.view().target_watts, 85);
@@ -873,7 +1130,12 @@ mod tests {
 
     fn recovery(at_secs: u64, target: u16, rpm: u16, remaining: u32) -> Input {
         Input::Status {
-            status: Status { recovery: true, elapsed_secs: remaining, pulse: 106, ..st(rpm, target, 0) },
+            status: Status {
+                recovery: true,
+                elapsed_secs: remaining,
+                pulse: 106,
+                ..st(rpm, target, 0)
+            },
             at: Duration::from_secs(at_secs),
         }
     }
@@ -886,7 +1148,12 @@ mod tests {
         let target = s.view().target_watts;
         // The cockpit still reports rpm for a moment after the button press.
         for at in 10..=80 {
-            let out = s.handle(recovery(at, target, if at < 14 { 40 } else { 0 }, 70 - at.min(70) as u32));
+            let out = s.handle(recovery(
+                at,
+                target,
+                if at < 14 { 40 } else { 0 },
+                70 - at.min(70) as u32,
+            ));
             assert_eq!(out, Output::default(), "at {at}");
             assert_eq!(s.view().phase, Phase::AutoPaused);
         }
@@ -899,7 +1166,10 @@ mod tests {
     }
 
     fn hold(s: &mut Session, on: bool, at_secs: u64) -> Output {
-        s.handle(Input::Hold { on, at: Duration::from_secs(at_secs) })
+        s.handle(Input::Hold {
+            on,
+            at: Duration::from_secs(at_secs),
+        })
     }
 
     #[test]
@@ -962,7 +1232,9 @@ mod tests {
         ride(&mut s, 1..=5);
         hold(&mut s, true, 6);
         let late = 6 + AUTO_FINISH_AFTER.as_secs() + 30;
-        s.handle(Input::Tick { at: Duration::from_secs(late) });
+        s.handle(Input::Tick {
+            at: Duration::from_secs(late),
+        });
         echo(&mut s, late + 1, 0);
         assert_eq!(s.view().phase, Phase::AutoPaused);
     }
@@ -999,10 +1271,10 @@ mod tests {
         for at in 6..=40 {
             assert_eq!(s.handle(recovery(at, 60, 0, 30)), Output::default());
         }
-        for at in 41..=43 {
+        for at in 41..=46 {
             assert_eq!(s.handle(status(at, 60, 0, 0)).send_power, None);
         }
-        assert_eq!(s.handle(status(44, 60, 0, 0)).send_power, Some(25));
+        assert_eq!(s.handle(status(47, 60, 0, 0)).send_power, Some(25));
     }
 
     #[test]
@@ -1048,11 +1320,11 @@ mod tests {
         assert_eq!(s.view().phase, Phase::Active);
         assert_eq!(s.handle(Input::Connected).send_power, Some(60));
         assert!(s.view().connected);
-        // Confirmation starts over: 3 statuses without it, the 4th resends.
-        for at in 6..=8 {
+        // Confirmation starts over: 6 statuses without it, the 7th resends.
+        for at in 6..=11 {
             assert_eq!(s.handle(status(at, 25, 25, 60)).send_power, None);
         }
-        assert_eq!(s.handle(status(9, 25, 25, 60)).send_power, Some(60));
+        assert_eq!(s.handle(status(12, 25, 25, 60)).send_power, Some(60));
     }
 
     #[test]
@@ -1114,12 +1386,12 @@ mod tests {
         start(&mut s);
         ride(&mut s, 1..=5);
         assert_eq!(s.handle(Input::Stop).send_power, Some(25));
-        for at in 6..=8 {
+        for at in 6..=11 {
             assert_eq!(s.handle(status(at, 60, 60, 60)).send_power, None);
         }
-        assert_eq!(s.handle(status(9, 60, 60, 60)).send_power, Some(25));
-        assert_eq!(s.handle(status(10, 25, 25, 60)).send_power, None);
-        assert_eq!(s.handle(status(11, 40, 40, 60)).send_power, None);
+        assert_eq!(s.handle(status(12, 60, 60, 60)).send_power, Some(25));
+        assert_eq!(s.handle(status(13, 25, 25, 60)).send_power, None);
+        assert_eq!(s.handle(status(14, 40, 40, 60)).send_power, None);
         assert!(s.is_finished());
         assert!(!s.view().overridden);
         assert_eq!(s.view().last, Some(st(60, 40, 40)));
@@ -1142,7 +1414,7 @@ mod tests {
         let mut s = program();
         start(&mut s);
         s.handle(Input::Stop);
-        for at in 1..=8 {
+        for at in 1..=14 {
             s.handle(status(at, 60, 60, 60));
         }
         assert!(!s.min_confirmed());
@@ -1285,15 +1557,15 @@ mod tests {
         start(&mut s);
         ride(&mut s, 1..=5);
         assert_eq!(s.handle(Input::Pause).send_power, Some(25));
-        for at in 6..=13 {
-            let expected = if at == 9 { Some(25) } else { None };
+        for at in 6..=19 {
+            let expected = if at == 12 { Some(25) } else { None };
             assert_eq!(
                 s.handle(status(at, 40, 40, 60)).send_power,
                 expected,
                 "at {at}"
             );
         }
-        assert_eq!(s.handle(status(14, 40, 40, 60)).send_power, None);
+        assert_eq!(s.handle(status(20, 40, 40, 60)).send_power, None);
         assert_eq!(s.view().target_watts, 60);
         assert!(!s.view().overridden);
         assert_eq!(s.handle(Input::Resume).send_power, Some(60));
@@ -1304,11 +1576,12 @@ mod tests {
         let mut s = program();
         start(&mut s);
         assert_eq!(ride(&mut s, 1..=600).last(), Some(&(600, 150)));
-        for at in 601..=603 {
-            assert_eq!(s.handle(status(at, 80, 0, 0)).send_power, None);
+        for at in 601..=606 {
+            let rpm = if at < 604 { 60 } else { 0 };
+            assert_eq!(s.handle(status(at, 80, 0, rpm)).send_power, None);
         }
-        // 4th unconfirmed status (would resend 150) and 3 s without rpm.
-        assert_eq!(s.handle(status(604, 80, 0, 0)).send_power, Some(25));
+        // 7th unconfirmed status (would resend 150) and 3 s without rpm.
+        assert_eq!(s.handle(status(607, 80, 0, 0)).send_power, Some(25));
         assert_eq!(s.view().phase, Phase::AutoPaused);
     }
 
@@ -1316,18 +1589,20 @@ mod tests {
     fn resend_on_program_end_gives_min() {
         let mut s = program();
         start(&mut s);
-        ride(&mut s, 1..=2096);
+        ride(&mut s, 1..=2093);
         assert_eq!(s.handle(Input::Adjust(100)).send_power, Some(160));
-        for at in 2097..=2099 {
+        for at in 2094..=2099 {
             assert_eq!(s.handle(status(at, 60, 60, 60)).send_power, None);
         }
-        // 4th unconfirmed status (would resend 160) and the program ends.
+        // 7th unconfirmed status (would resend 160) and the program ends.
         assert_eq!(s.handle(status(2100, 60, 60, 60)).send_power, Some(25));
         assert!(s.is_finished());
     }
 
     fn tick(at_secs: u64) -> Input {
-        Input::Tick { at: Duration::from_secs(at_secs) }
+        Input::Tick {
+            at: Duration::from_secs(at_secs),
+        }
     }
 
     #[test]
@@ -1420,9 +1695,18 @@ mod tests {
 
     /// Feeds statuses with the device target `device` from `from` to `to` and
     /// returns every `(at, send_power)`.
-    fn feed_device(s: &mut Session, device: u16, rpm: u16, ats: std::ops::RangeInclusive<u64>) -> Vec<(u64, u16)> {
-        ats.filter_map(|at| s.handle(status(at, device, 0, rpm)).send_power.map(|w| (at, w)))
-            .collect()
+    fn feed_device(
+        s: &mut Session,
+        device: u16,
+        rpm: u16,
+        ats: std::ops::RangeInclusive<u64>,
+    ) -> Vec<(u64, u16)> {
+        ats.filter_map(|at| {
+            s.handle(status(at, device, 0, rpm))
+                .send_power
+                .map(|w| (at, w))
+        })
+        .collect()
     }
 
     #[test]
@@ -1431,10 +1715,13 @@ mod tests {
         start(&mut s);
         ride(&mut s, 1..=5);
         assert_eq!(s.handle(Input::Pause).send_power, Some(25));
-        // Resend at 9, accepted at 13, retried at 28, resend at 32, accepted at 36, retried at 51.
-        assert_eq!(feed_device(&mut s, 40, 60, 6..=51), vec![(9, 25), (28, 25), (32, 25), (51, 25)]);
+        // Resend at 12, accepted at 19, retried at 34, resend at 41, accepted at 48, retried at 63.
+        assert_eq!(
+            feed_device(&mut s, 40, 60, 6..=63),
+            vec![(12, 25), (34, 25), (41, 25), (63, 25)]
+        );
         // The device takes it: no more retries.
-        assert_eq!(feed_device(&mut s, 25, 60, 52..=90), vec![]);
+        assert_eq!(feed_device(&mut s, 25, 60, 64..=100), vec![]);
         assert_eq!(s.view().target_watts, 60);
         assert_eq!(s.handle(Input::Resume).send_power, Some(60));
     }
@@ -1442,9 +1729,12 @@ mod tests {
     #[test]
     fn accepted_value_while_auto_paused_retries_min_every_15s() {
         let mut s = auto_paused();
-        assert_eq!(feed_device(&mut s, 40, 0, 14..=36), vec![(17, 25), (36, 25)]);
+        assert_eq!(
+            feed_device(&mut s, 40, 0, 14..=42),
+            vec![(20, 25), (42, 25)]
+        );
         // A cockpit change to the minimum ends the retries.
-        assert_eq!(feed_device(&mut s, 25, 0, 37..=80), vec![]);
+        assert_eq!(feed_device(&mut s, 25, 0, 43..=80), vec![]);
         assert_eq!(s.view().phase, Phase::AutoPaused);
     }
 
@@ -1454,9 +1744,12 @@ mod tests {
         start(&mut s);
         ride(&mut s, 1..=5);
         assert_eq!(s.handle(Input::Stop).send_power, Some(25));
-        assert_eq!(feed_device(&mut s, 60, 60, 6..=28), vec![(9, 25), (28, 25)]);
+        assert_eq!(
+            feed_device(&mut s, 60, 60, 6..=34),
+            vec![(12, 25), (34, 25)]
+        );
         assert!(!s.min_confirmed());
-        assert_eq!(feed_device(&mut s, 25, 60, 29..=29), vec![]);
+        assert_eq!(feed_device(&mut s, 25, 60, 35..=35), vec![]);
         assert!(s.min_confirmed());
     }
 
@@ -1479,5 +1772,451 @@ mod tests {
         assert!((v.distance_m - 30000.0).abs() < 1e-6, "{}", v.distance_m);
         assert!((v.energy_kj - 360.0).abs() < 1e-6, "{}", v.energy_kj);
         assert!(!s.is_finished());
+    }
+
+    // --- Route mode -------------------------------------------------------
+
+    /// Straight line northwards at constant `grade` (rise/run), `len` m.
+    fn ramp(len: f64, grade: f64) -> Arc<Route> {
+        let pts: Vec<[f64; 3]> = (0..=(len / 10.0) as usize)
+            .map(|i| [0.0, i as f64 * 10.0, 100.0 + grade * i as f64 * 10.0])
+            .collect();
+        Arc::new(crate::route::from_local(&pts).unwrap().0)
+    }
+
+    fn route_session(route: &Arc<Route>, difficulty_pct: u8) -> Session {
+        let settings = RouteSettings {
+            difficulty_pct,
+            curve_max_deg: 90,
+        };
+        Session::with_route(route.clone(), settings, 80.0, DeviceLimits::default())
+    }
+
+    fn half(i: u64) -> Duration {
+        Duration::from_millis(i * 500)
+    }
+
+    /// A status at half-second step `i` from a device that has taken over the last value sent.
+    fn route_echo(s: &mut Session, i: u64, rpm: u16) -> Output {
+        let w = s.link.map_or(25, |l| l.watts);
+        s.handle(Input::Status {
+            status: st(rpm, w, w),
+            at: half(i),
+        })
+    }
+
+    fn rv(s: &Session) -> RouteView {
+        s.view().route.expect("route view")
+    }
+
+    /// Pedal speed in m/s in the session's current gear.
+    fn v_pedal(s: &Session, rpm: f64) -> f64 {
+        let v = rv(s);
+        rpm / 60.0 * f64::from(v.front) / f64::from(v.rear) * 2.10
+    }
+
+    #[test]
+    fn route_ride_sets_power_from_cadence_and_gear() {
+        let route = ramp(2000.0, 0.0);
+        let mut s = route_session(&route, 100);
+        assert_eq!(s.view().phase, Phase::Waiting);
+        let v = v_pedal(&s, 90.0);
+        let want = DeviceLimits::default().clamp(crate::drive::power(v, 0.0, 90.0).round() as i32);
+        assert_eq!(route_echo(&mut s, 0, 90).send_power, Some(want));
+        assert_eq!(s.view().phase, Phase::Active);
+        for i in 1..=10 {
+            assert_eq!(route_echo(&mut s, i, 90).send_power, None, "i {i}");
+        }
+        let view = s.view();
+        assert_eq!(view.target_watts, want);
+        let r = view.route.unwrap();
+        assert!((r.speed_kmh - v * 3.6).abs() < 1e-9, "{}", r.speed_kmh);
+        assert_eq!(view.last.unwrap().speed_x10, (v * 36.0).round() as u16);
+        assert!((r.pos_m - v * 5.0).abs() < 1e-6, "{}", r.pos_m);
+        assert!((view.distance_m - r.pos_m).abs() < 1e-9);
+        assert_eq!(r.length_m, route.length_m());
+        assert_eq!(r.difficulty_pct, 100);
+        assert_eq!(r.curve_max_deg, 90);
+        assert!(view.segment_index.is_none() && view.program_secs.is_none());
+    }
+
+    #[test]
+    fn route_ride_shift_raises_power() {
+        let route = ramp(2000.0, 0.0);
+        let mut s = route_session(&route, 100);
+        for i in 0..=10 {
+            route_echo(&mut s, i, 90);
+        }
+        let (w0, g0) = (s.view().target_watts, rv(&s).gear);
+        assert_eq!(s.handle(Input::Shift(1)).send_power, None);
+        assert_eq!(rv(&s).gear, g0 + 1);
+        let w1 = route_echo(&mut s, 11, 90).send_power.expect("new power");
+        assert!(w1 > w0, "{w0} -> {w1}");
+        assert_eq!(s.view().target_watts, w1);
+        let r = rv(&s);
+        assert_eq!(usize::from(r.gear_count), crate::drive::gears().len());
+        let g = crate::drive::gears()[usize::from(r.gear) - 1];
+        assert_eq!((r.front, r.rear), (g.front, g.rear));
+    }
+
+    #[test]
+    fn route_ride_difficulty_change() {
+        let route = ramp(2000.0, 0.08);
+        let mut s = route_session(&route, 100);
+        s.handle(Input::Shift(-4));
+        for i in 0..=10 {
+            route_echo(&mut s, i, 90);
+        }
+        let w0 = s.view().target_watts;
+        assert_eq!(s.handle(Input::Difficulty(50)).send_power, None);
+        assert_eq!(rv(&s).difficulty_pct, 50);
+        let w1 = route_echo(&mut s, 11, 90).send_power.expect("new power");
+        assert!(w1 < w0, "{w0} -> {w1}");
+        // The real grade is shown, not the scaled one.
+        assert!((rv(&s).grade_pct - 8.0).abs() < 0.1, "{}", rv(&s).grade_pct);
+    }
+
+    #[test]
+    fn route_ride_ignores_cockpit_change_and_adjust() {
+        let route = ramp(2000.0, 0.0);
+        let mut s = route_session(&route, 100);
+        for i in 0..=10 {
+            route_echo(&mut s, i, 90);
+        }
+        let w = s.view().target_watts;
+        assert_eq!(s.handle(Input::Adjust(10)).send_power, None);
+        assert_eq!(s.view().target_watts, w);
+        let cockpit = |i| Input::Status {
+            status: st(90, w + 20, w),
+            at: half(i),
+        };
+        assert_eq!(s.handle(cockpit(11)).send_power, None);
+        assert!(!s.view().overridden);
+        assert_eq!(s.view().target_watts, w);
+        assert_eq!(s.handle(cockpit(12)).send_power, Some(w));
+        assert!(!s.view().overridden);
+        assert_eq!(route_echo(&mut s, 13, 90).send_power, None);
+    }
+
+    #[test]
+    fn route_ride_rolls_downhill_without_auto_pause() {
+        let route = ramp(3000.0, -0.06);
+        let mut s = route_session(&route, 100);
+        for i in 0..=10 {
+            route_echo(&mut s, i, 90);
+        }
+        let mut pos = rv(&s).pos_m;
+        for i in 11..=50 {
+            route_echo(&mut s, i, 0);
+            assert_eq!(s.view().phase, Phase::Active, "i {i}");
+            let now = rv(&s).pos_m;
+            assert!(now > pos, "i {i}");
+            pos = now;
+        }
+        assert_eq!(s.view().target_watts, 25);
+        assert!(
+            rv(&s).speed_kmh > v_pedal(&s, 90.0) * 3.6,
+            "{}",
+            rv(&s).speed_kmh
+        );
+    }
+
+    #[test]
+    fn route_ride_pauses_when_stopped_on_a_climb() {
+        let route = ramp(2000.0, 0.06);
+        let mut s = route_session(&route, 100);
+        for i in 0..=10 {
+            route_echo(&mut s, i, 90);
+        }
+        let mut stopped = None;
+        let mut paused = None;
+        for i in 11..=200 {
+            let out = route_echo(&mut s, i, 0);
+            if s.view().phase == Phase::AutoPaused {
+                assert_eq!(out.send_power, Some(25));
+                paused = Some(i);
+                break;
+            }
+            if stopped.is_none() && rv(&s).speed_kmh < 1.0 {
+                stopped = Some(i);
+            }
+        }
+        let (stopped, paused) = (stopped.expect("slowed down"), paused.expect("paused"));
+        // Rolling on for more than 3 s after pedalling stopped, then 3 s below 1 km/h.
+        assert!(stopped > 11 + 6, "stopped {stopped}");
+        assert!(
+            (stopped + 6..=stopped + 7).contains(&paused),
+            "stopped {stopped} paused {paused}"
+        );
+        let pos = rv(&s).pos_m;
+        for i in paused + 1..=paused + 10 {
+            route_echo(&mut s, i, 0);
+        }
+        assert_eq!(rv(&s).pos_m, pos);
+    }
+
+    #[test]
+    fn route_ride_does_not_start_while_rolling_start_without_pedalling() {
+        let route = ramp(2000.0, -0.06);
+        let mut s = route_session(&route, 100);
+        for i in 0..=10 {
+            assert_eq!(route_echo(&mut s, i, 0).send_power, None);
+        }
+        assert_eq!(s.view().phase, Phase::Waiting);
+        assert_eq!(rv(&s).pos_m, 0.0);
+    }
+
+    #[test]
+    fn route_ride_keeps_position_across_disconnect() {
+        let route = ramp(2000.0, 0.0);
+        let mut s = route_session(&route, 100);
+        for i in 0..=20 {
+            route_echo(&mut s, i, 90);
+        }
+        let (pos, secs) = (rv(&s).pos_m, s.view().ride_secs);
+        let step = v_pedal(&s, 90.0) * 0.5;
+        s.handle(Input::Disconnected);
+        for at in 11..=40 {
+            s.handle(tick(at));
+        }
+        assert_eq!(s.view().phase, Phase::AutoPaused);
+        assert_eq!(s.handle(Input::Connected).send_power, Some(25));
+        route_echo(&mut s, 82, 90);
+        assert_eq!(s.view().phase, Phase::Active);
+        assert_eq!(rv(&s).pos_m, pos);
+        let mut prev = (pos, secs);
+        for i in 83..=90 {
+            route_echo(&mut s, i, 90);
+            let now = (rv(&s).pos_m, s.view().ride_secs);
+            assert!(
+                (now.0 - prev.0 - step).abs() < 1e-6,
+                "i {i}: {} -> {}",
+                prev.0,
+                now.0
+            );
+            assert!(now.1 <= prev.1 + 1, "i {i}");
+            prev = now;
+        }
+        assert_eq!(s.view().ride_secs, secs + 4);
+    }
+
+    #[test]
+    fn route_ride_finishes_at_the_end() {
+        let route = ramp(300.0, 0.0);
+        let mut s = route_session(&route, 100);
+        let mut last = None;
+        for i in 0..=400 {
+            last = route_echo(&mut s, i, 90).send_power.or(last);
+            if s.is_finished() {
+                break;
+            }
+        }
+        assert_eq!(s.view().phase, Phase::Finished);
+        assert_eq!(last, Some(25));
+        assert_eq!(rv(&s).pos_m, route.length_m());
+        assert_eq!(s.view().distance_m, route.length_m());
+    }
+
+    #[test]
+    fn route_samples_carry_virtual_speed_position_and_gear() {
+        let route = ramp(2000.0, 0.0);
+        let mut s = route_session(&route, 100);
+        route_echo(&mut s, 0, 90);
+        let mut samples = Vec::new();
+        for i in 1..=6 {
+            if let Some(sample) = route_echo(&mut s, i, 90).sample {
+                let r = rv(&s);
+                assert_eq!(sample.route_m, Some(r.pos_m));
+                assert_eq!(sample.gear, Some(r.gear));
+                assert_eq!(sample.status.speed_x10, (r.speed_kmh * 10.0).round() as u16);
+                // The device's own speed (rpm 90 -> 31.5 km/h) is replaced.
+                assert_ne!(sample.status.speed_x10, 315);
+                assert_eq!(sample.target_watts, s.view().target_watts);
+                samples.push(sample.ride_secs);
+            }
+        }
+        assert_eq!(samples, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn watt_program_samples_have_no_route_fields() {
+        let mut s = program();
+        start(&mut s);
+        let sample = echo(&mut s, 1, 60).sample.unwrap();
+        assert_eq!((sample.route_m, sample.gear), (None, None));
+        assert!(s.view().route.is_none());
+        // Shifting is ignored outside route mode.
+        assert_eq!(s.handle(Input::Shift(1)).send_power, None);
+        assert_eq!(s.handle(Input::Difficulty(50)).send_power, None);
+    }
+
+    #[test]
+    fn watt_program_unchanged_with_half_second_statuses() {
+        let mut whole = program();
+        start(&mut whole);
+        let want = ride(&mut whole, 1..=750);
+
+        let mut s = program();
+        start(&mut s);
+        let mut sends = Vec::new();
+        let mut samples = Vec::new();
+        for i in 1..=1500u64 {
+            let w = s.link.map_or(25, |l| l.watts);
+            let out = s.handle(Input::Status {
+                status: st(60, w, w),
+                at: half(i),
+            });
+            if let Some(p) = out.send_power {
+                sends.push((u64::from(s.view().ride_secs), p));
+            }
+            if let Some(sample) = out.sample {
+                samples.push(sample.ride_secs);
+            }
+        }
+        assert_eq!(sends, want);
+        assert_eq!(samples, (1..=750).collect::<Vec<_>>());
+        // The cockpit override still works.
+        assert_eq!(s.view().target_watts, 80);
+        let cockpit = Input::Status {
+            status: st(60, 100, 90),
+            at: half(1501),
+        };
+        assert_eq!(s.handle(cockpit).send_power, None);
+        assert!(s.view().overridden);
+        assert_eq!(s.view().target_watts, 100);
+    }
+
+    /// Pedals down a 6 % descent, then freewheels until faster than the pedals;
+    /// the next half-second step is 41.
+    fn coasting_downhill() -> Session {
+        let route = ramp(3000.0, -0.06);
+        let mut s = route_session(&route, 100);
+        for i in 0..=10 {
+            route_echo(&mut s, i, 90);
+        }
+        for i in 11..=40 {
+            route_echo(&mut s, i, 0);
+        }
+        assert!(
+            rv(&s).speed_kmh > v_pedal(&s, 90.0) * 3.6 + 5.0,
+            "{}",
+            rv(&s).speed_kmh
+        );
+        s
+    }
+
+    fn assert_standing(s: &Session) {
+        assert_eq!(rv(s).speed_kmh, 0.0);
+        assert_eq!(s.view().last.unwrap().speed_x10, 0);
+    }
+
+    fn assert_at_pedal_speed(s: &Session) {
+        assert_eq!(s.view().phase, Phase::Active);
+        assert!(
+            (rv(s).speed_kmh - v_pedal(s, 90.0) * 3.6).abs() < 1e-9,
+            "{}",
+            rv(s).speed_kmh
+        );
+    }
+
+    #[test]
+    fn route_pause_and_resume_start_from_standstill() {
+        let mut s = coasting_downhill();
+        assert_eq!(s.handle(Input::Pause).send_power, Some(25));
+        assert_standing(&s);
+        let pos = rv(&s).pos_m;
+        for i in 41..=50 {
+            route_echo(&mut s, i, 90);
+            assert_standing(&s);
+        }
+        assert_eq!(rv(&s).pos_m, pos);
+        assert!(s.handle(Input::Resume).send_power.is_some());
+        assert_at_pedal_speed(&s);
+    }
+
+    #[test]
+    fn route_resume_sends_power_for_current_gear_and_cadence() {
+        let route = ramp(2000.0, 0.0);
+        let mut s = route_session(&route, 100);
+        for i in 0..=10 {
+            route_echo(&mut s, i, 90);
+        }
+        let before = s.view().target_watts;
+        s.handle(Input::Pause);
+        route_echo(&mut s, 11, 90);
+        s.handle(Input::Shift(3));
+        let v = v_pedal(&s, 90.0);
+        let want = DeviceLimits::default().clamp(crate::drive::power(v, 0.0, 90.0).round() as i32);
+        assert!(want > before, "{before} -> {want}");
+        assert_eq!(s.handle(Input::Resume).send_power, Some(want));
+        assert_eq!(s.view().target_watts, want);
+    }
+
+    #[test]
+    fn route_silence_pause_resumes_from_standstill() {
+        let mut s = coasting_downhill();
+        s.handle(Input::Disconnected);
+        for at in 21..=27 {
+            s.handle(tick(at));
+        }
+        assert_eq!(s.view().phase, Phase::AutoPaused);
+        assert_standing(&s);
+        assert_eq!(s.handle(Input::Connected).send_power, Some(25));
+        route_echo(&mut s, 60, 90);
+        assert_at_pedal_speed(&s);
+    }
+
+    #[test]
+    fn route_hold_pauses_from_standstill_until_released() {
+        let mut s = coasting_downhill();
+        assert_eq!(hold_at(&mut s, true, half(41)).send_power, Some(25));
+        assert_eq!(s.view().phase, Phase::AutoPaused);
+        assert_standing(&s);
+        let pos = rv(&s).pos_m;
+        for i in 42..=50 {
+            route_echo(&mut s, i, 90);
+            assert_eq!(s.view().phase, Phase::AutoPaused);
+            assert_standing(&s);
+        }
+        assert_eq!(rv(&s).pos_m, pos);
+        hold_at(&mut s, false, half(51));
+        route_echo(&mut s, 52, 90);
+        assert_at_pedal_speed(&s);
+    }
+
+    fn hold_at(s: &mut Session, on: bool, at: Duration) -> Output {
+        s.handle(Input::Hold { on, at })
+    }
+
+    #[test]
+    fn route_recovery_pauses_from_standstill() {
+        let mut s = coasting_downhill();
+        let w = s.view().target_watts;
+        let rec = Input::Status {
+            status: Status {
+                recovery: true,
+                elapsed_secs: 59,
+                ..st(0, w, 0)
+            },
+            at: half(41),
+        };
+        assert_eq!(s.handle(rec), Output::default());
+        assert_eq!(s.view().phase, Phase::AutoPaused);
+        assert_standing(&s);
+        route_echo(&mut s, 42, 90);
+        assert_at_pedal_speed(&s);
+    }
+
+    #[test]
+    fn finished_route_shows_virtual_standstill() {
+        let route = ramp(300.0, 0.0);
+        let mut s = route_session(&route, 100);
+        let mut i = 0;
+        while !s.is_finished() {
+            route_echo(&mut s, i, 90);
+            i += 1;
+        }
+        route_echo(&mut s, i, 90);
+        assert_standing(&s);
     }
 }

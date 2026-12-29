@@ -35,10 +35,10 @@ export function bandValues(view) {
 }
 
 /**
- * The hint while the rider paused. The large view has no "Weiter" button: it names the RIGHT key when a keypad
- * is connected, otherwise the tap back to the normal view.
+ * The hint while the rider paused. A view without buttons (large, grid) has no "Weiter" button: it names the RIGHT key when a keypad
+ * is connected, otherwise a switch back to the cockpit.
  */
-export function pausedHint(big, keypad) {
-  if (!big) return 'Pausiert – „Weiter“ zum Fortsetzen';
-  return keypad ? 'Pausiert – Taste RECHTS zum Fortsetzen' : 'Pausiert – auf den Verlauf tippen, dann „Weiter“';
+export function pausedHint(noButtons, keypad) {
+  if (!noButtons) return 'Pausiert – „Weiter“ zum Fortsetzen';
+  return keypad ? 'Pausiert – Taste RECHTS zum Fortsetzen' : 'Pausiert – ins Cockpit wechseln, dann „Weiter“';
 }

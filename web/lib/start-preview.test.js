@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { describeBlocks, statsLine, historyText } from './start-preview.js';
+import { describeBlocks, historyText, figures, smallLines } from './start-preview.js';
 
 const step = (name, secs, a, b = a) => ({ name, duration_secs: secs, start_watts: a, end_watts: b });
 
@@ -39,14 +39,8 @@ test('describeBlocks: pyramid shows rise and fall', () => {
 
 const seg = (start, secs, a, b = a) => ({ start_secs: start, duration_secs: secs, start_watts: a, end_watts: b });
 
-test('statsLine: average and highest target, work on target', () => {
-  // 60 s at 100 W and a 60 s ramp 100→200 W: 6 + 9 = 15 kJ over 120 s.
-  assert.equal(statsLine([seg(0, 60, 100), seg(60, 60, 100, 200)]), 'Ø 125 W · max 200 W · ≈ 15 kJ · 15 kcal');
-  assert.equal(statsLine([]), '');
-});
-
 const ride = (startedAt, extra = {}) => ({
-  program_name: 'Pyramide', finished: true, started_at: startedAt,
+  program_id: 7, finished: true, started_at: startedAt,
   avg_watts: 118, avg_pulse: 132, elevation_gain_m: 82.4, ...extra,
 });
 
@@ -56,11 +50,37 @@ test('historyText: count and the newest finished ride of this program', () => {
     ride(oct24 + 86_400, { finished: false }),
     ride(oct24),
     ride(oct24 - 86_400, { avg_watts: 100 }),
-    ride(oct24 - 2 * 86_400, { program_name: 'Andere' }),
+    ride(oct24 - 2 * 86_400, { program_id: 8 }),
     ride(oct24 - 3 * 86_400, { avg_pulse: null }),
   ];
-  assert.equal(historyText(rides, 'Pyramide'), '3× gefahren · zuletzt am 24.10.2026: Ø 118 W, Ø Puls 132, 82 Hm');
-  assert.equal(historyText([ride(oct24, { avg_pulse: null })], 'Pyramide'), '1× gefahren · zuletzt am 24.10.2026: Ø 118 W, 82 Hm');
-  assert.equal(historyText(rides, 'Neu'), 'Noch nie gefahren');
-  assert.equal(historyText([], 'Pyramide'), 'Noch nie gefahren');
+  assert.equal(historyText(rides, 7), '3× gefahren · zuletzt am 24.10.2026: Ø 118 W, Ø Puls 132, 82 Hm');
+  assert.equal(historyText([ride(oct24, { avg_pulse: null })], 7), '1× gefahren · zuletzt am 24.10.2026: Ø 118 W, 82 Hm');
+  assert.equal(historyText(rides, 9), 'Noch nie gefahren');
+  assert.equal(historyText([], 7), 'Noch nie gefahren');
+});
+
+test('figures and smallLines: a program', () => {
+  const segments = [{ duration_secs: 720, start_watts: 60, end_watts: 100 }, { duration_secs: 720, start_watts: 140, end_watts: 140 }];
+  const detail = { total_secs: 1440, segments, program: { blocks: [] }, elevation_preview: { gain_m: 63.2 } };
+  assert.deepEqual(figures(detail), [
+    { value: '24:00', label: 'Gesamtdauer' }, { value: '110 W', label: 'im Schnitt' },
+    { value: '≈ 158 kJ', label: 'Arbeit' }, { value: '≈ 63 Hm', label: 'bergauf' }]);
+  assert.deepEqual(smallLines(detail), ['max 140 W · ≈ 158 kcal']);
+  assert.deepEqual(figures({ ...detail, elevation_preview: null }).map((f) => f.label), ['Gesamtdauer', 'im Schnitt', 'Arbeit']);
+  assert.deepEqual(figures({ total_secs: 0, segments: [], program: { blocks: [] } }), [{ value: '0:00', label: 'Gesamtdauer' }]);
+  assert.deepEqual(smallLines({ total_secs: 0, segments: [], program: { blocks: [] } }), []);
+});
+
+test('figures and smallLines: a route', () => {
+  const route = { difficulty_pct: 50, curve_max_deg: 70, stats: { length_m: 15000, gain_m: 907.6, max_ele_m: 1400.2, min_ele_m: 500 } };
+  const detail = { total_secs: 0, segments: [], program: { blocks: [], route } };
+  assert.deepEqual(figures(detail), [{ value: '15,0 km', label: 'Strecke' }, { value: '908 Hm', label: 'bergauf' }, { value: '1400 m', label: 'höchster Punkt' }]);
+  assert.deepEqual(smallLines(detail), ['Schwierigkeit 50 % · Kurven bis 70°']);
+});
+
+test('historyText: free rides do not count those of a deleted program', () => {
+  const ride = (program_id, program_name, avg_watts) => ({ finished: true, program_id, program_name, avg_watts, avg_pulse: null, elevation_gain_m: 5, started_at: 1792843200 });
+  const rides = [ride(null, 'Gelöscht', 200), ride(null, null, 90), ride(null, null, 80), ride(4, 'Pyramide', 110)];
+  assert.match(historyText(rides, null), /^2× gefahren · zuletzt am .*: Ø 90 W/);
+  assert.equal(historyText([rides[0]], null), 'Noch nie gefahren');
 });

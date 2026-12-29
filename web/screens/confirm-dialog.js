@@ -2,13 +2,13 @@
 // the message is shown in the dialog and it stays open. Closes on success.
 
 import { el } from '../lib/dom.js';
+import { lockPage } from './sheet.js';
 
 /**
  * @param {{ title: string, text: string, confirmLabel: string, onConfirm: () => Promise<void> }} opts
  */
 export function openConfirmDialog({ title, text, confirmLabel, onConfirm }) {
   const opener = document.activeElement;
-  const main = document.getElementById('app');
   let busy = false;
   let closed = false;
 
@@ -25,10 +25,10 @@ export function openConfirmDialog({ title, text, confirmLabel, onConfirm }) {
   function close() {
     if (busy || closed) return;
     closed = true;
-    if (main) main.inert = false;
     document.removeEventListener('keydown', onKey);
     window.removeEventListener('hashchange', onHash);
     backdrop.remove();
+    lockPage();
     if (opener && opener.isConnected) opener.focus();
   }
   function onKey(ev) {
@@ -62,7 +62,7 @@ export function openConfirmDialog({ title, text, confirmLabel, onConfirm }) {
   }
 
   document.body.append(backdrop);
-  if (main) main.inert = true;
+  lockPage();
   document.addEventListener('keydown', onKey);
   window.addEventListener('hashchange', onHash);
   // The safe choice has the focus.

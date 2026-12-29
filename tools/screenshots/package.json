@@ -4,7 +4,10 @@
   "type": "module",
   "description": "Takes the README screenshots from a demo database and the simulated ergometer",
   "scripts": {
-    "shots": "node shots.mjs"
+    "shots": "node shots.mjs",
+    "tour": "node tour.mjs",
+    "stress": "node stress.mjs",
+    "inventory": "node inventory.mjs"
   },
   "dependencies": {
     "playwright": "1.64.1"

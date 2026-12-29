@@ -14,6 +14,11 @@ use crate::protocol::{DeviceLimits, LineReader};
 /// Maximum change of the actual watts per second.
 const RAMP_WATTS_PER_SEC: f32 = 15.0;
 
+/// Ramp after a standstill (lively mode only), like the real AX1's soft start.
+const SOFT_START_WATTS_PER_SEC: f32 = 7.0;
+/// How long the soft start lasts once pedalling resumes.
+const SOFT_START_SECS: f32 = 10.0;
+
 /// Pulse of the running lively simulation (0 = none), for the simulated chest strap.
 static SIM_PULSE: AtomicU16 = AtomicU16::new(0);
 
@@ -73,6 +78,10 @@ pub struct SimErgometer {
     /// Seconds since the start, for the wobble.
     clock: f32,
     heart: HeartModel,
+    /// Was standing still at the last tick (also before the first one).
+    standing: bool,
+    /// Seconds of soft start left (lively mode).
+    soft_start: f32,
 }
 
 impl SimErgometer {
@@ -90,6 +99,8 @@ impl SimErgometer {
             lively: false,
             clock: 0.0,
             heart: HeartModel::new(60.0),
+            standing: true,
+            soft_start: 0.0,
         }
     }
 
@@ -107,14 +118,17 @@ impl SimErgometer {
         self.target = self.limits.clamp(i32::from(self.target) + i32::from(delta));
     }
 
-    /// The cadence the cockpit reports: `rpm`, wobbling by up to ±4 when lively.
+    /// The cadence the cockpit reports: `rpm`, wobbling by up to ±4 when lively. Lively
+    /// also reacts to load: a hard gear (high actual watts) slows the legs down.
     fn cadence(&self) -> u16 {
         if !self.lively || self.rpm == 0 {
             return self.rpm;
         }
         let t = f64::from(self.clock);
         let wobble = 3.0 * (t / 17.0).sin() + 1.5 * (t / 5.0).sin();
-        (f64::from(self.rpm) + wobble).round().max(1.0) as u16
+        let load = (150.0 / f64::from(self.actual).max(40.0)).powf(0.2);
+        let base = (f64::from(self.rpm) * load).clamp(50.0, 100.0);
+        (base + wobble).round().max(1.0) as u16
     }
 
     /// The pulse field: 0 like a cockpit without a receiver, unless lively.
@@ -135,9 +149,16 @@ impl SimErgometer {
             self.elapsed += secs;
             self.distance += f32::from(self.speed_x10()) / 10.0 / 3600.0 * 10.0 * secs;
             let goal = f32::from(self.target);
-            let step = RAMP_WATTS_PER_SEC * secs;
+            if self.lively && self.standing {
+                self.soft_start = SOFT_START_SECS;
+            }
+            self.standing = false;
+            let rate = if self.soft_start > 0.0 { SOFT_START_WATTS_PER_SEC } else { RAMP_WATTS_PER_SEC };
+            self.soft_start = (self.soft_start - secs).max(0.0);
+            let step = rate * secs;
             self.actual += (goal - self.actual).clamp(-step, step);
         } else {
+            self.standing = true;
             self.actual = (self.actual - RAMP_WATTS_PER_SEC * secs).max(0.0);
         }
         self.energy += self.actual * secs / 1000.0 * 4.0;
@@ -373,13 +394,45 @@ mod tests {
         parse_status(&s.handle("ST").unwrap()).unwrap()
     }
     #[test]
+    fn lively_cadence_drops_under_load() {
+        let avg = |watts: u16| {
+            let mut s = lively_at(watts);
+            for _ in 0..200 {
+                s.tick(1.0);
+            }
+            let sum: u32 = (0..100)
+                .map(|_| {
+                    s.tick(1.0);
+                    let rpm = status(&mut s).rpm;
+                    assert!((45..=105).contains(&rpm), "{rpm}");
+                    u32::from(rpm)
+                })
+                .sum();
+            sum as f32 / 100.0
+        };
+        let (light, hard) = (avg(100), avg(300));
+        assert!(hard + 5.0 < light, "{hard} vs {light}");
+    }
+    #[test]
+    fn ramp_is_slow_after_standstill() {
+        let mut s = lively_at(200);
+        s.tick(1.0);
+        assert_eq!(status(&mut s).actual_watts, 7);
+        for _ in 0..9 {
+            s.tick(1.0);
+        }
+        assert_eq!(status(&mut s).actual_watts, 70);
+        s.tick(1.0);
+        assert_eq!(status(&mut s).actual_watts, 85);
+    }
+    #[test]
     fn lively_cadence_stays_in_band() {
         let mut s = lively_at(100);
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..600 {
             s.tick(1.0);
             let rpm = status(&mut s).rpm;
-            assert!((84..=92).contains(&rpm), "{rpm}");
+            assert!((90..=105).contains(&rpm), "{rpm}");
             seen.insert(rpm);
         }
         assert!(seen.len() >= 3, "{seen:?}");

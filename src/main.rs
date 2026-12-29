@@ -18,6 +18,10 @@ mod adapter;
 mod hrm;
 mod strap;
 mod demo;
+mod route;
+mod drive;
+mod functest;
+mod functest_report;
 #[cfg(target_os = "linux")]
 mod strap_bluez;
 
@@ -107,7 +111,7 @@ async fn server(listen: std::net::SocketAddr) -> anyhow::Result<()> {
     tracing::info!(?keys_source, "key source");
     let db = db::open(&db_path)?;
     // The handle goes straight into the manager so no Connected event is missed.
-    let device = device::spawn_device(url, Duration::from_secs(1));
+    let device = device::spawn_device(url, Duration::from_millis(500));
     let device_monitor = device.monitor();
     let keys = match &keys_source {
         keys::KeysSource::Device => "device",

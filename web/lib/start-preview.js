@@ -1,7 +1,8 @@
-// Pure helper for the start dialog: short text lines describing a program's blocks.
+// Pure helpers for the preview before a ride: figures and short text lines describing a program.
 
-import { duration, energyLine } from './format.js';
-import { gainText } from './elevation.js';
+import { duration, energy, km } from './format.js';
+import { gainText, heightText } from './elevation.js';
+import { settingsText } from './route-edit.js';
 
 function describeStep(s) {
   const watts = s.start_watts === s.end_watts ? `${s.start_watts} W` : `${s.start_watts}→${s.end_watts} W`;
@@ -41,8 +42,8 @@ export function describeBlocks(program) {
   return lines;
 }
 
-/** "Ø 125 W · max 200 W · ≈ 15 kJ · 15 kcal" for the program ridden on target; "" without segments. */
-export function statsLine(segments) {
+/** Work in joules, seconds and highest watts of the program ridden on target. */
+function totals(segments) {
   let joules = 0;
   let secs = 0;
   let max = 0;
@@ -51,18 +52,43 @@ export function statsLine(segments) {
     secs += s.duration_secs;
     max = Math.max(max, s.start_watts, s.end_watts);
   }
-  if (secs === 0) return '';
-  return `Ø ${Math.round(joules / secs)} W · max ${max} W · ≈ ${energyLine(joules / 1000)}`;
+  return { joules, secs, max };
+}
+
+/** The big figures of the preview for the JSON of GET /api/programs/{id}. */
+export function figures(detail) {
+  const route = detail.program && detail.program.route;
+  if (route) {
+    return [
+      { value: `${km(route.stats.length_m)} km`, label: 'Strecke' },
+      { value: gainText(route.stats.gain_m), label: 'bergauf' },
+      { value: heightText(route.stats.max_ele_m), label: 'höchster Punkt' },
+    ];
+  }
+  const out = [{ value: duration(detail.total_secs), label: 'Gesamtdauer' }];
+  const { joules, secs } = totals(detail.segments);
+  if (secs > 0) out.push({ value: `${Math.round(joules / secs)} W`, label: 'im Schnitt' }, { value: `≈ ${energy(joules / 1000).kj} kJ`, label: 'Arbeit' });
+  if (detail.elevation_preview) out.push({ value: `≈ ${gainText(detail.elevation_preview.gain_m)}`, label: 'bergauf' });
+  return out;
+}
+
+/** What stands small below the big figures. */
+export function smallLines(detail) {
+  const route = detail.program && detail.program.route;
+  if (route) return [settingsText(route)];
+  const { joules, secs, max } = totals(detail.segments);
+  return secs > 0 ? [`max ${max} W · ≈ ${energy(joules / 1000).kcal} kcal`] : [];
 }
 
 const pad = (n) => String(n).padStart(2, '0');
 
 /**
- * The rider's finished rides of this program (matched by name, `rides` newest first):
+ * The rider's finished rides of this program (matched by id, `rides` newest first):
  * "3× gefahren · zuletzt am 24.10.2026: Ø 118 W, Ø Puls 132, 82 Hm" or "Noch nie gefahren".
+ * `programId` null: rides without a program. Those of a deleted program keep its name and do not count.
  */
-export function historyText(rides, programName) {
-  const done = (rides || []).filter((r) => r.finished && r.program_name === programName);
+export function historyText(rides, programId) {
+  const done = (rides || []).filter((r) => r.finished && (programId == null ? r.program_id == null && !r.program_name : r.program_id === programId));
   if (done.length === 0) return 'Noch nie gefahren';
   const last = done[0];
   const d = new Date(last.started_at * 1000);
